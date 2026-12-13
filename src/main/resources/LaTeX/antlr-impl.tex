@@ -35,12 +35,12 @@
 \title{\textbf{antlr-impl: An Interpreter for a subset of the IJVM and 8088 instruction sets}}
 \author{
   Antonio Masala \\
-  \texttt{a.masala@protonmail.ch} \\
+  \texttt{anton@icmc.it} \\
   \and
   Marco La Civita \\
   \texttt{m.lacivita@studenti.unica.it}
 }
-\date{\today}
+\date{July 16, 2025}
 \begin{document}
 
 \maketitle
@@ -100,7 +100,7 @@ IJVM implements a pure stack machine where all computation occurs through operan
 8088 simulates x86 processor behaviour with register support. It provides 16-bit general-purpose registers that can also be accessed as 8-bit components, segment registers for memory management, and a flag register that maintains condition codes for arithmetic and logical operations. The system offers direct memory access with manual allocation and addressing. Memory simulation supports multiple addressing modes including direct addressing, register indirect addressing, and more complex calculations involving base registers, index registers, and displacement values. Effective addresses are calculated dynamically and both byte and word memory access are provided.
 
 \subsection{Tracing and Monitoring}
-The interpreter includes a tracing system built around the \texttt{Tracer} and \texttt{Snapshot} classes to aid in debugging and in understanding program execution steps. The tracing architecture follows a snapshot-based approach where the current execution state is captured and displayed in the terminal with a easy-to-read formatting.
+The interpreter includes a tracing system built around the \texttt{Tracer} and \texttt{Snapshot} classes to aid in debugging and in understanding program execution steps. The tracing architecture follows a snapshot-based approach where the current execution state is captured and displayed in the terminal with a easy-to-read formatting.
 
 \subsubsection{Snapshot}
 A snapshot captures the complete program state at specific execution points (by default, a snapshot is taken after each executed instruction), each language interpreter has a different way of saving a snapshot dictated by the usefulness of the data captured.
