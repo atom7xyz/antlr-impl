@@ -1,255 +1,224 @@
 package xyz.atom7.parser.asm8088.semantic;
 
 import lombok.Getter;
-import lombok.Setter;
+import org.antlr.v4.runtime.Token;
+import org.jetbrains.annotations.Nullable;
 import xyz.atom7.api.parser.semantic.SymbolTable;
 
 import java.util.*;
 
 /**
- * A symbol table implementation for 8088 assembly semantic analysis.
- * Tracks labels, constants, variables, and sections.
+ * Symbol table for 8088 assembly semantic analysis.
+ * Tracks constants and section-scoped labels with exact case-sensitive lookup
+ * (matching the 8088 interpreter) plus case-insensitive suggestions for diagnostics.
  */
 public class ASM8088SymbolTable extends SymbolTable
 {
-    // Symbol types in 8088 assembly
-    public enum SymbolType {
-        LABEL,        // Jump targets
-        CONSTANT,     // Assigned constants (ID = NUM)
-        SECTION,      // Sections (.SECT .DATA, .TEXT, .BSS)
-        REGISTER      // Hardware registers
-    }
-    
-    // Symbol entry to track information about each symbol
+    /**
+     * Memory sections supported in 8088 assembly programs.
+     */
     @Getter
-    public static class SymbolEntry
+    public enum Section
+    {
+        TEXT(".TEXT"),
+        DATA(".DATA"),
+        BSS(".BSS");
+
+        private final String directive;
+
+        Section(String directive)
+        {
+            this.directive = directive;
+        }
+
+        @Override
+        public String toString()
+        {
+            return directive;
+        }
+    }
+
+    /**
+     * Symbol kinds in 8088 assembly.
+     */
+    public enum SymbolType
+    {
+        CODE_LABEL,
+        DATA_LABEL,
+        UNSECTIONED_LABEL,
+        CONSTANT
+    }
+
+    /**
+     * Metadata for a declared symbol.
+     */
+    @Getter
+    public static final class SymbolEntry
     {
         private final String name;
         private final SymbolType type;
-        private final String section; // Which section the symbol belongs to
-        @Setter
-        private Integer value;        // For constants
-        @Setter
-        private boolean defined;      // If label/constant has been defined
-        @Setter
-        private boolean referenced;   // If symbol has been referenced
-        
-        public SymbolEntry(String name, SymbolType type, String section)
-        {
-            this(name, type, section, null);
-        }
-        
-        public SymbolEntry(String name, SymbolType type, String section, Integer value)
+        @Nullable
+        private final Section section;
+        @Nullable
+        private final Token declarationToken;
+        @Nullable
+        private final Integer value;
+        private final boolean hasDirective;
+        private boolean referenced;
+
+        public SymbolEntry(String name,
+                           SymbolType type,
+                           @Nullable Section section,
+                           @Nullable Token declarationToken,
+                           @Nullable Integer value,
+                           boolean hasDirective)
         {
             this.name = name;
             this.type = type;
             this.section = section;
+            this.declarationToken = declarationToken;
             this.value = value;
-            this.defined = type == SymbolType.REGISTER; // Registers are predefined
+            this.hasDirective = hasDirective;
             this.referenced = false;
         }
-    }
-    
-    // Map to store symbols by name (using case-insensitive map)
-    private final Map<String, SymbolEntry> symbols = new HashMap<>();
-    
-    // Map to store normalized names (lowercase) to original names for case-insensitive lookup
-    private final Map<String, String> normalizedNames = new HashMap<>();
 
-    // Current section (.DATA, .TEXT, .BSS)
-    @Getter
-    private String currentSection = null;
-    
-    // Initialize symbol table with predefined registers
-    public ASM8088SymbolTable()
-    {
-        initializeRegisters();
-    }
-    
-    /**
-     * Initialize all CPU registers as predefined symbols
-     */
-    private void initializeRegisters()
-    {
-        // General-purpose registers
-        addRegister("AX");
-        addRegister("BX");
-        addRegister("CX");
-        addRegister("DX");
-        
-        // Index registers
-        addRegister("SI");
-        addRegister("DI");
-        
-        // Pointer registers
-        addRegister("BP");
-        addRegister("SP");
-        
-        // 8-bit registers
-        addRegister("AL");
-        addRegister("AH");
-        addRegister("BL");
-        addRegister("BH");
-        addRegister("CL");
-        addRegister("CH");
-        addRegister("DL");
-        addRegister("DH");
-    }
-    
-    /**
-     * Add a register to the symbol table
-     */
-    private void addRegister(String name)
-    {
-        SymbolEntry entry = new SymbolEntry(name, SymbolType.REGISTER, null);
-        symbols.put(name, entry);
-        normalizedNames.put(name.toLowerCase(), name);
-    }
-    
-    /**
-     * Set the current section for symbol operations
-     */
-    public void setCurrentSection(String section)
-    {
-        currentSection = section;
-        
-        // Add the section as a symbol if it doesn't exist
-        String normalizedSection = section.toLowerCase();
-        if (!normalizedNames.containsKey(normalizedSection)) {
-            SymbolEntry entry = new SymbolEntry(section, SymbolType.SECTION, null);
-            symbols.put(section, entry);
-            normalizedNames.put(normalizedSection, section);
-        }
-    }
-
-    /**
-     * Add a label to the symbol table
-     */
-    public void addLabel(String name)
-    {
-        String normalizedName = name.toLowerCase();
-        
-        // If the symbol already exists, update it
-        if (normalizedNames.containsKey(normalizedName)) {
-            String originalName = normalizedNames.get(normalizedName);
-            SymbolEntry entry = symbols.get(originalName);
-            
-            if (entry.getType() == SymbolType.LABEL && !entry.isDefined()) {
-                // Forward reference is now defined
-                entry.setDefined(true);
-            }
-        } else {
-            // New label
-            SymbolEntry entry = new SymbolEntry(name, SymbolType.LABEL, currentSection);
-            entry.setDefined(true);
-            symbols.put(name, entry);
-            normalizedNames.put(normalizedName, name);
-        }
-    }
-    
-    /**
-     * Add a constant to the symbol table
-     */
-    public void addConstant(String name, int value)
-    {
-        String normalizedName = name.toLowerCase();
-        
-        SymbolEntry entry = new SymbolEntry(name, SymbolType.CONSTANT, currentSection, value);
-        entry.setDefined(true);
-        symbols.put(name, entry);
-        normalizedNames.put(normalizedName, name);
-    }
-    
-    /**
-     * Reference a symbol without defining it (forward reference)
-     */
-    public void referenceSymbol(String name)
-    {
-        String normalizedName = name.toLowerCase();
-        
-        // If the symbol already exists, mark it as referenced
-        if (normalizedNames.containsKey(normalizedName)) {
-            String originalName = normalizedNames.get(normalizedName);
-            SymbolEntry entry = symbols.get(originalName);
-            entry.setReferenced(true);
-        } else {
-            // Create a forward reference
-            SymbolEntry entry = new SymbolEntry(name, SymbolType.LABEL, currentSection);
-            entry.setReferenced(true);
-            symbols.put(name, entry);
-            normalizedNames.put(normalizedName, name);
-        }
-    }
-    
-    /**
-     * Look up a symbol by name.
-     * This method performs case-insensitive lookups.
-     */
-    public SymbolEntry lookupSymbol(String name)
-    {
-        String normalizedName = name.toLowerCase();
-        
-        if (normalizedNames.containsKey(normalizedName)) {
-            String originalName = normalizedNames.get(normalizedName);
-            return symbols.get(originalName);
-        }
-        
-        return null;
-    }
-    
-    /**
-     * Check if a symbol exists
-     */
-    public boolean symbolExists(String name)
-    {
-        return lookupSymbol(name) != null;
-    }
-    
-    /**
-     * Check if a symbol is defined (not just a forward reference)
-     */
-    public boolean isSymbolDefined(String name)
-    {
-        SymbolEntry entry = lookupSymbol(name);
-        return entry != null && entry.isDefined();
-    }
-
-    /**
-     * Get all unreferenced symbols
-     */
-    public List<SymbolEntry> getUnreferencedSymbols()
-    {
-        List<SymbolEntry> unreferenced = new ArrayList<>();
-        
-        for (SymbolEntry entry : symbols.values())
+        public boolean isLabel()
         {
-            // Skip predefined registers and sections
-            if (entry.getType() == SymbolType.REGISTER || entry.getType() == SymbolType.SECTION) {
-                continue;
-            }
-            
-            if (entry.isDefined() && !entry.isReferenced()) {
-                unreferenced.add(entry);
-            }
+            return type == SymbolType.CODE_LABEL
+                    || type == SymbolType.DATA_LABEL
+                    || type == SymbolType.UNSECTIONED_LABEL;
         }
-        
-        return unreferenced;
-    }
-    
-    /**
-     * Get all undefined symbols (referenced but not defined)
-     */
-    public List<SymbolEntry> getUndefinedSymbols()
-    {
-        List<SymbolEntry> undefined = new ArrayList<>();
-        
-        for (SymbolEntry entry : symbols.values())
+
+        public int getLine()
         {
-            if (entry.isReferenced() && !entry.isDefined()) {
-                undefined.add(entry);
+            return declarationToken != null ? declarationToken.getLine() : -1;
+        }
+
+        void markReferenced()
+        {
+            this.referenced = true;
+        }
+    }
+
+    private final Map<String, SymbolEntry> symbols = new LinkedHashMap<>();
+    private final Map<String, SymbolEntry> lowerCaseIndex = new HashMap<>();
+
+    /**
+     * Resets all stored symbols.
+     */
+    public void clear()
+    {
+        symbols.clear();
+        lowerCaseIndex.clear();
+    }
+
+    /**
+     * Defines a constant assignment (e.g. {@code _EXIT = 1}).
+     *
+     * @param name Constant identifier
+     * @param value Parsed integer value
+     * @param token Declaration token
+     * @return The newly created entry
+     */
+    public SymbolEntry defineConstant(String name, int value, @Nullable Token token)
+    {
+        SymbolEntry entry = new SymbolEntry(name, SymbolType.CONSTANT, null, token, value, false);
+        register(entry);
+        return entry;
+    }
+
+    /**
+     * Defines a label in the given section.
+     *
+     * @param name Label identifier
+     * @param section Section in which the label is declared, or {@code null} if outside any section
+     * @param hasDirective Whether a data directive appears on the same line
+     * @param token Declaration token
+     * @return The newly created entry
+     */
+    public SymbolEntry defineLabel(String name,
+                                   @Nullable Section section,
+                                   boolean hasDirective,
+                                   @Nullable Token token)
+    {
+        SymbolType type;
+        if (section == Section.TEXT) {
+            type = SymbolType.CODE_LABEL;
+        }
+        else if (section == Section.DATA || section == Section.BSS) {
+            type = SymbolType.DATA_LABEL;
+        }
+        else {
+            type = SymbolType.UNSECTIONED_LABEL;
+        }
+
+        SymbolEntry entry = new SymbolEntry(name, type, section, token, null, hasDirective);
+        register(entry);
+        return entry;
+    }
+
+    private void register(SymbolEntry entry)
+    {
+        symbols.put(entry.getName(), entry);
+        lowerCaseIndex.putIfAbsent(entry.getName().toLowerCase(Locale.ROOT), entry);
+    }
+
+    /**
+     * Exact case-sensitive symbol lookup.
+     */
+    @Nullable
+    public SymbolEntry lookup(String name)
+    {
+        return symbols.get(name);
+    }
+
+    /**
+     * Case-insensitive lookup used only to suggest likely spelling fixes.
+     */
+    @Nullable
+    public SymbolEntry lookupCaseInsensitive(String name)
+    {
+        return lowerCaseIndex.get(name.toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Checks whether a symbol with this exact name is defined.
+     */
+    public boolean exists(String name)
+    {
+        return symbols.containsKey(name);
+    }
+
+    /**
+     * Marks a defined symbol as referenced.
+     */
+    public void markReferenced(String name)
+    {
+        SymbolEntry entry = symbols.get(name);
+        if (entry != null) {
+            entry.markReferenced();
+        }
+    }
+
+    /**
+     * Returns all declared labels that were never referenced, in declaration order.
+     */
+    public List<SymbolEntry> getUnreferencedLabels()
+    {
+        List<SymbolEntry> result = new ArrayList<>();
+        for (SymbolEntry entry : symbols.values()) {
+            if (entry.isLabel() && !entry.isReferenced()) {
+                result.add(entry);
             }
         }
-        
-        return undefined;
+        return result;
     }
-} 
+
+    /**
+     * Returns an unmodifiable view of all defined symbols in declaration order.
+     */
+    public Collection<SymbolEntry> getAllSymbols()
+    {
+        return Collections.unmodifiableCollection(symbols.values());
+    }
+}

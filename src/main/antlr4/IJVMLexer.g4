@@ -46,14 +46,14 @@ COMMA: ',';
 COLON: ':';
 
 // Number formats
-fragment DECIMAL_DIGIT: '-'? [0-9];
+fragment DECIMAL_DIGIT: [0-9];
 fragment HEX_DIGIT: [0-9a-fA-F];
 fragment OCTAL_DIGIT: [0-7];
 fragment HEX_PREFIX: '0' [xX];
 fragment OCTAL_PREFIX: [oO];
 fragment NUM_HEX: HEX_PREFIX HEX_DIGIT+;
 fragment NUM_OCTAL: OCTAL_PREFIX OCTAL_DIGIT+;
-fragment NUM_DECIMAL: DECIMAL_DIGIT+;
+fragment NUM_DECIMAL: '-'? DECIMAL_DIGIT+;
 NUM: (NUM_HEX | NUM_OCTAL | NUM_DECIMAL);
 
 // Identifiers

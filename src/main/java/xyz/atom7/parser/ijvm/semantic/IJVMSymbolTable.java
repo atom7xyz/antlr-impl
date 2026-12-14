@@ -1,233 +1,347 @@
 package xyz.atom7.parser.ijvm.semantic;
 
 import lombok.Getter;
-import lombok.Setter;
+import org.antlr.v4.runtime.Token;
+import org.jetbrains.annotations.Nullable;
 import xyz.atom7.api.parser.semantic.SymbolTable;
 
 import java.util.*;
 
 /**
- * A symbol table implementation for IJVM semantic analysis.
- * Tracks variables, methods, and constants and their scopes.
+ * Symbol table for IJVM semantic analysis with separated namespaces matching {@code IJVMProgram}:
+ * <ul>
+ *   <li>Constants ({@code .constant}): global, case-insensitive</li>
+ *   <li>Methods ({@code .method}): global, case-sensitive</li>
+ *   <li>Variables (parameters and {@code .var} locals): per-scope, case-sensitive</li>
+ *   <li>Labels ({@code label:}): per-scope, case-sensitive</li>
+ * </ul>
  */
 public class IJVMSymbolTable extends SymbolTable
 {
-    
-    // Symbol types in IJVM
-    public enum SymbolType {
-        CONSTANT,
-        VARIABLE,
-        METHOD,
-        LABEL
-    }
-    
-    // Symbol entry to track information about each symbol
+    public static final String MAIN_SCOPE = "main";
+
+    /**
+     * Global constant entry from a {@code .constant} block.
+     */
     @Getter
-    public static class SymbolEntry
+    public static final class ConstantEntry
     {
         private final String name;
-        private final SymbolType type;
-        private final String scope;
-        private final int value; // For constants
-        private final List<String> parameters; // For methods
-        @Setter
-        private boolean initialized; // For variables
-        
-        public SymbolEntry(String name, SymbolType type, String scope)
-        {
-            this(name, type, scope, 0, Collections.emptyList());
-        }
-        
-        public SymbolEntry(String name, SymbolType type, String scope, int value, List<String> parameters)
+        private final int value;
+        @Nullable
+        private final Token declarationToken;
+        private boolean referenced;
+
+        public ConstantEntry(String name, int value, @Nullable Token declarationToken)
         {
             this.name = name;
-            this.type = type;
-            this.scope = scope;
             this.value = value;
-            this.parameters = parameters;
-            this.initialized = type != SymbolType.VARIABLE; // Only variables need initialization
+            this.declarationToken = declarationToken;
+            this.referenced = false;
+        }
+
+        public int getLine()
+        {
+            return declarationToken != null ? declarationToken.getLine() : -1;
+        }
+
+        void markReferenced()
+        {
+            this.referenced = true;
         }
     }
-    
-    // Map to store symbols by scope and name (using case-insensitive map for lookup)
-    private final Map<String, Map<String, SymbolEntry>> scopedSymbols = new HashMap<>();
-    
-    // Map to store normalized names (lowercase) to original names for case-insensitive lookup
-    private final Map<String, Map<String, String>> normalizedNames = new HashMap<>();
-    
-    // Global scope for constants
-    private static final String GLOBAL_SCOPE = "GLOBAL";
-    
-    // Current scope for analysis
-    private String currentScope = GLOBAL_SCOPE;
-    
-    // Initialize symbol table with global scope
-    public IJVMSymbolTable()
-    {
-        scopedSymbols.put(GLOBAL_SCOPE, new HashMap<>());
-        normalizedNames.put(GLOBAL_SCOPE, new HashMap<>());
-    }
-    
+
     /**
-     * Set the current scope for symbol operations
+     * Global method signature entry from a {@code .method} header.
      */
-    public void enterScope(String scope)
+    @Getter
+    public static final class MethodEntry
     {
-        currentScope = scope;
-        scopedSymbols.putIfAbsent(scope, new HashMap<>());
-        normalizedNames.putIfAbsent(scope, new HashMap<>());
-    }
-    
-    /**
-     * Reset to global scope
-     */
-    public void exitScope()
-    {
-        currentScope = GLOBAL_SCOPE;
-    }
-    
-    /**
-     * Add a constant to the symbol table
-     */
-    public void addConstant(String name, int value)
-    {
-        SymbolEntry entry = new SymbolEntry(name, SymbolType.CONSTANT, GLOBAL_SCOPE, value, Collections.emptyList());
-        scopedSymbols.get(GLOBAL_SCOPE).put(name, entry);
-        normalizedNames.get(GLOBAL_SCOPE).put(name.toLowerCase(), name);
-    }
-    
-    /**
-     * Add a variable to the current scope
-     */
-    public void addVariable(String name)
-    {
-        SymbolEntry entry = new SymbolEntry(name, SymbolType.VARIABLE, currentScope);
-        scopedSymbols.get(currentScope).put(name, entry);
-        normalizedNames.get(currentScope).put(name.toLowerCase(), name);
-    }
-    
-    /**
-     * Add a method to the symbol table
-     */
-    public void addMethod(String name, List<String> parameters)
-    {
-        SymbolEntry entry = new SymbolEntry(name, SymbolType.METHOD, GLOBAL_SCOPE, 0, parameters);
-        scopedSymbols.get(GLOBAL_SCOPE).put(name, entry);
-        normalizedNames.get(GLOBAL_SCOPE).put(name.toLowerCase(), name);
-    }
-    
-    /**
-     * Add a label to the current scope
-     */
-    public void addLabel(String name)
-    {
-        SymbolEntry entry = new SymbolEntry(name, SymbolType.LABEL, currentScope);
-        scopedSymbols.get(currentScope).put(name, entry);
-        normalizedNames.get(currentScope).put(name.toLowerCase(), name);
-    }
-    
-    /**
-     * Mark a variable as initialized in the current scope
-     */
-    public void markVariableInitialized(String name)
-    {
-        SymbolEntry entry = lookupSymbol(name);
-        if (entry != null && entry.getType() == SymbolType.VARIABLE) {
-            entry.setInitialized(true);
+        private final String name;
+        private final List<String> parameters;
+        @Nullable
+        private final Token declarationToken;
+        private boolean referenced;
+
+        public MethodEntry(String name, List<String> parameters, @Nullable Token declarationToken)
+        {
+            this.name = name;
+            this.parameters = Collections.unmodifiableList(new ArrayList<>(parameters));
+            this.declarationToken = declarationToken;
+            this.referenced = false;
+        }
+
+        public int getParameterCount()
+        {
+            return parameters.size();
+        }
+
+        public int getLine()
+        {
+            return declarationToken != null ? declarationToken.getLine() : -1;
+        }
+
+        void markReferenced()
+        {
+            this.referenced = true;
         }
     }
-    
+
     /**
-     * Look up a symbol by name, checking the current scope first, then global.
-     * This method performs case-insensitive lookups.
+     * Local variable or parameter entry within {@code .main} or a {@code .method}.
      */
-    public SymbolEntry lookupSymbol(String name)
+    @Getter
+    public static final class VariableEntry
     {
-        String normalizedName = name.toLowerCase();
-        
-        // Try to find symbol using normalized name
-        SymbolEntry entry = lookupInScope(currentScope, normalizedName);
-        if (entry != null) {
-            return entry;
+        private final String name;
+        private final int slotIndex;
+        private final boolean parameter;
+        @Nullable
+        private final Token declarationToken;
+        private boolean read;
+        private boolean written;
+
+        public VariableEntry(String name, int slotIndex, boolean parameter, @Nullable Token declarationToken)
+        {
+            this.name = name;
+            this.slotIndex = slotIndex;
+            this.parameter = parameter;
+            this.declarationToken = declarationToken;
+            this.read = false;
+            this.written = parameter;
         }
-        
-        // If not in current scope and not in global scope, try global scope
-        if (!currentScope.equals(GLOBAL_SCOPE)) {
-            entry = lookupInScope(GLOBAL_SCOPE, normalizedName);
-            if (entry != null) {
-                return entry;
-            }
+
+        public int getLine()
+        {
+            return declarationToken != null ? declarationToken.getLine() : -1;
         }
-        
-        // Direct lookup in case normalized map is out of sync
-        entry = directLookupInScope(currentScope, name);
-        if (entry != null) {
+
+        public void markRead()
+        {
+            this.read = true;
+        }
+
+        public void markWritten()
+        {
+            this.written = true;
+        }
+    }
+
+    /**
+     * Label entry within {@code .main} or a {@code .method}.
+     */
+    @Getter
+    public static final class LabelEntry
+    {
+        private final String name;
+        private final int statementIndex;
+        @Nullable
+        private final Token declarationToken;
+        private boolean referenced;
+
+        public LabelEntry(String name, int statementIndex, @Nullable Token declarationToken)
+        {
+            this.name = name;
+            this.statementIndex = statementIndex;
+            this.declarationToken = declarationToken;
+            this.referenced = false;
+        }
+
+        public int getLine()
+        {
+            return declarationToken != null ? declarationToken.getLine() : -1;
+        }
+
+        public void markReferenced()
+        {
+            this.referenced = true;
+        }
+    }
+
+    /**
+     * Local scope table holding variables and labels for {@code .main} or a single {@code .method}.
+     */
+    public static final class ScopeTable
+    {
+        @Getter
+        private final String scopeName;
+        private final Map<String, VariableEntry> variables = new LinkedHashMap<>();
+        private final Map<String, VariableEntry> variableLowerCase = new HashMap<>();
+        private final Map<String, LabelEntry> labels = new LinkedHashMap<>();
+        private final Map<String, LabelEntry> labelLowerCase = new HashMap<>();
+
+        public ScopeTable(String scopeName)
+        {
+            this.scopeName = scopeName;
+        }
+
+        public VariableEntry defineVariable(String name, boolean parameter, @Nullable Token token)
+        {
+            VariableEntry entry = new VariableEntry(name, variables.size(), parameter, token);
+            variables.put(name, entry);
+            variableLowerCase.putIfAbsent(name.toLowerCase(Locale.ROOT), entry);
             return entry;
         }
 
-        if (currentScope.equals(GLOBAL_SCOPE)) {
-            return null;
+        @Nullable
+        public VariableEntry lookupVariable(String name)
+        {
+            return variables.get(name);
         }
 
-        entry = directLookupInScope(GLOBAL_SCOPE, name);
+        @Nullable
+        public VariableEntry lookupVariableCaseInsensitive(String name)
+        {
+            return variableLowerCase.get(name.toLowerCase(Locale.ROOT));
+        }
+
+        public int getVariableCount()
+        {
+            return variables.size();
+        }
+
+        public Collection<VariableEntry> getVariables()
+        {
+            return Collections.unmodifiableCollection(variables.values());
+        }
+
+        public LabelEntry defineLabel(String name, int statementIndex, @Nullable Token token)
+        {
+            LabelEntry entry = new LabelEntry(name, statementIndex, token);
+            labels.put(name, entry);
+            labelLowerCase.putIfAbsent(name.toLowerCase(Locale.ROOT), entry);
+            return entry;
+        }
+
+        @Nullable
+        public LabelEntry lookupLabel(String name)
+        {
+            return labels.get(name);
+        }
+
+        @Nullable
+        public LabelEntry lookupLabelCaseInsensitive(String name)
+        {
+            return labelLowerCase.get(name.toLowerCase(Locale.ROOT));
+        }
+
+        public Collection<LabelEntry> getLabels()
+        {
+            return Collections.unmodifiableCollection(labels.values());
+        }
+    }
+
+    private final Map<String, ConstantEntry> constants = new LinkedHashMap<>();
+    private final Map<String, MethodEntry> methods = new LinkedHashMap<>();
+    private final Map<String, MethodEntry> methodLowerCase = new HashMap<>();
+    private final Map<String, ScopeTable> scopes = new LinkedHashMap<>();
+
+    /**
+     * Clears all constants, methods, and scopes.
+     */
+    public void clear()
+    {
+        constants.clear();
+        methods.clear();
+        methodLowerCase.clear();
+        scopes.clear();
+    }
+
+    // -------------------------------------------------------------------------
+    // Constants (global, case-insensitive)
+    // -------------------------------------------------------------------------
+
+    public ConstantEntry defineConstant(String name, int value, @Nullable Token token)
+    {
+        ConstantEntry entry = new ConstantEntry(name, value, token);
+        constants.put(name.toUpperCase(Locale.ROOT), entry);
         return entry;
     }
-    
-    /**
-     * Helper method to lookup in a specific scope
-     */
-    private SymbolEntry lookupInScope(String scope, String normalizedName)
+
+    @Nullable
+    public ConstantEntry lookupConstant(String name)
     {
-        Map<String, SymbolEntry> scopeSymbols = scopedSymbols.get(scope);
-        Map<String, String> scopeNormalized = normalizedNames.get(scope);
-        
-        if (scopeSymbols != null && scopeNormalized != null) {
-            String originalName = scopeNormalized.get(normalizedName);
-            if (originalName != null && scopeSymbols.containsKey(originalName)) {
-                return scopeSymbols.get(originalName);
-            }
+        return constants.get(name.toUpperCase(Locale.ROOT));
+    }
+
+    public void markConstantReferenced(String name)
+    {
+        ConstantEntry entry = lookupConstant(name);
+        if (entry != null) {
+            entry.markReferenced();
         }
-        return null;
+    }
+
+    public Collection<ConstantEntry> getConstants()
+    {
+        return Collections.unmodifiableCollection(constants.values());
+    }
+
+    // -------------------------------------------------------------------------
+    // Methods (global, case-sensitive)
+    // -------------------------------------------------------------------------
+
+    public MethodEntry defineMethod(String name, List<String> parameters, @Nullable Token token)
+    {
+        MethodEntry entry = new MethodEntry(name, parameters, token);
+        methods.put(name, entry);
+        methodLowerCase.putIfAbsent(name.toLowerCase(Locale.ROOT), entry);
+        return entry;
+    }
+
+    @Nullable
+    public MethodEntry lookupMethod(String name)
+    {
+        return methods.get(name);
+    }
+
+    @Nullable
+    public MethodEntry lookupMethodCaseInsensitive(String name)
+    {
+        return methodLowerCase.get(name.toLowerCase(Locale.ROOT));
+    }
+
+    public void markMethodReferenced(String name)
+    {
+        MethodEntry entry = methods.get(name);
+        if (entry != null) {
+            entry.markReferenced();
+        }
+    }
+
+    public Collection<MethodEntry> getMethods()
+    {
+        return Collections.unmodifiableCollection(methods.values());
+    }
+
+    // -------------------------------------------------------------------------
+    // Scopes (main + methods)
+    // -------------------------------------------------------------------------
+
+    public ScopeTable createScope(String scopeName)
+    {
+        ScopeTable scope = new ScopeTable(scopeName);
+        scopes.put(scopeName, scope);
+        return scope;
+    }
+
+    @Nullable
+    public ScopeTable getScope(String scopeName)
+    {
+        return scopes.get(scopeName);
     }
 
     /**
-     * Helper method to directly lookup in a specific scope
+     * Searches other scopes for a label with the given name to produce clearer error messages.
      */
-    private SymbolEntry directLookupInScope(String scope, String name)
+    @Nullable
+    public String findLabelScopeExcluding(String labelName, String excludedScope)
     {
-        Map<String, SymbolEntry> scopeSymbols = scopedSymbols.get(scope);
-        if (scopeSymbols != null && scopeSymbols.containsKey(name)) {
-            return scopeSymbols.get(name);
+        for (ScopeTable scope : scopes.values()) {
+            if (!scope.getScopeName().equals(excludedScope) && scope.lookupLabel(labelName) != null) {
+                return scope.getScopeName();
+            }
         }
         return null;
-    }
-    
-    /**
-     * Check if a symbol exists in any scope
-     */
-    public boolean symbolExists(String name)
-    {
-        return lookupSymbol(name) != null;
-    }
-    
-    /**
-     * Check if a method exists with the given name
-     */
-    public boolean methodExists(String name)
-    {
-        SymbolEntry entry = lookupSymbol(name);
-        return entry != null && entry.getType() == SymbolType.METHOD;
-    }
-    
-    /**
-     * Get method parameter count for checking method calls
-     */
-    public int getMethodParameterCount(String name)
-    {
-        SymbolEntry entry = lookupSymbol(name);
-        if (entry != null && entry.getType() == SymbolType.METHOD) {
-            return entry.getParameters().size();
-        }
-        return -1;
     }
 }

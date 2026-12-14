@@ -56,7 +56,9 @@ public class ASM8088Program<T extends ASM8088Instruction> extends Interpreter<T>
      */
     private int textSize;
 
-    private static final Set<String> BYTE_OPCODES = Set.of("MOVB", "ADDB", "SUBB", "CMPB", "DIVB", "XORB", "MULB");
+    private static final Set<String> BYTE_OPCODES = Set.of(
+            "MOVB", "ADDB", "ADCB", "SUBB", "SBBB", "CMPB", "DIVB",
+            "ANDB", "ORB", "XORB", "MULB", "INCB", "DECB", "NOTB");
     private static final Pattern TERM = Pattern.compile("([+-]?)\\s*([^+\\-\\s]+)");
 
     /** True while an instruction accesses memory one byte at a time. */
@@ -578,6 +580,102 @@ public class ASM8088Program<T extends ASM8088Instruction> extends Interpreter<T>
                               " = AL:0x" + String.format("%02X", result & 0xFF) + 
                               " AH:0x" + String.format("%02X", (result >> 8) & 0xFF) + ") (8-bit)";
             debugln(formatDebug("MULB", "AL", oldAL, result & 0xFF, extraInfo));
+        });
+
+        addInstruction("INCB", (instr) -> {
+            String operand = instr.getArgument();
+            int value = getValue(operand) & 0xFF;
+            int result = value + 1;
+            boolean carry = scope.isCarryFlag();
+
+            setValue(operand, result);
+            scope.updateArithmeticFlags(value, 1, result, false, false);
+            scope.setCarryFlag(carry);
+
+            debugln(formatDebug("INCB", operand, value, result & 0xFF, "(8-bit)"));
+        });
+
+        addInstruction("DECB", (instr) -> {
+            String operand = instr.getArgument();
+            int value = getValue(operand) & 0xFF;
+            int result = value - 1;
+            boolean carry = scope.isCarryFlag();
+
+            setValue(operand, result);
+            scope.updateArithmeticFlags(value, 1, result, false, true);
+            scope.setCarryFlag(carry);
+
+            debugln(formatDebug("DECB", operand, value, result & 0xFF, "(8-bit)"));
+        });
+
+        addInstruction("NOTB", (instr) -> {
+            String operand = instr.getArgument();
+            int value = getValue(operand) & 0xFF;
+            int result = (~value) & 0xFF;
+
+            setValue(operand, result);
+
+            debugln(formatDebug("NOTB", operand, value, result, "(8-bit bitwise NOT)"));
+        });
+
+        addInstruction("ANDB", (instr) -> {
+            String dest = instr.getArgument();
+            String src = instr.getSecondArgument();
+
+            int destVal = getValue(dest) & 0xFF;
+            int srcVal = getValue(src) & 0xFF;
+            int result = destVal & srcVal;
+
+            setValue(dest, result);
+            scope.updateFlags(result, false);
+            scope.setCarryFlag(false);
+
+            debugln(formatDebugTwoOp("ANDB", dest, src, destVal, result, srcVal, "&") + " (8-bit)");
+        });
+
+        addInstruction("ORB", (instr) -> {
+            String dest = instr.getArgument();
+            String src = instr.getSecondArgument();
+
+            int destVal = getValue(dest) & 0xFF;
+            int srcVal = getValue(src) & 0xFF;
+            int result = destVal | srcVal;
+
+            setValue(dest, result);
+            scope.updateFlags(result, false);
+            scope.setCarryFlag(false);
+
+            debugln(formatDebugTwoOp("ORB", dest, src, destVal, result, srcVal, "|") + " (8-bit)");
+        });
+
+        addInstruction("ADCB", (instr) -> {
+            String dest = instr.getArgument();
+            String src = instr.getSecondArgument();
+
+            int destVal = getValue(dest) & 0xFF;
+            int srcVal = getValue(src) & 0xFF;
+            int carryVal = scope.isCarryFlag() ? 1 : 0;
+            int result = destVal + srcVal + carryVal;
+
+            setValue(dest, result);
+            scope.updateArithmeticFlags(destVal, srcVal + carryVal, result, false, false);
+
+            debugln(formatDebugTwoOp("ADCB", dest, src, destVal, result, srcVal, "+") + " (8-bit with carry)");
+        });
+
+        addInstruction("SBBB", (instr) -> {
+            String dest = instr.getArgument();
+            String src = instr.getSecondArgument();
+
+            int destVal = getValue(dest) & 0xFF;
+            int srcVal = getValue(src) & 0xFF;
+            int borrowVal = scope.isCarryFlag() ? 1 : 0;
+            int result = destVal - srcVal - borrowVal;
+
+            setValue(dest, result);
+            scope.updateArithmeticFlags(destVal, srcVal + borrowVal, result, false, true);
+
+            debugln(formatDebugTwoOp("SBBB", dest, src, destVal, result, srcVal, "-") + " (8-bit with borrow)");
         });
 
         addInstruction("LOOP", (instr) -> {
@@ -1334,13 +1432,18 @@ public class ASM8088Program<T extends ASM8088Instruction> extends Interpreter<T>
 
     /**
      * Returns the source text of an operand list or a value list in the form that the interpreter evaluates.
-     * Register names become upper case, octal numbers become decimal and (expression) becomes [expression].
+     * Register names become upper case, octal numbers become decimal, and all memory addressing forms
+     * (including as88 forms such as 8(BP), (BX)(SI), and v1(BX)(SI)) become canonical [expression].
      *
      * @param node The parse tree node
      * @return The normalized text
      */
     private static String normalizedText(ParseTree node)
     {
+        if (node instanceof asm8088Parser.MemoryContext) {
+            return normalizedMemory((asm8088Parser.MemoryContext) node);
+        }
+
         if (node instanceof TerminalNode) {
             TerminalNode terminal = (TerminalNode) node;
             String text = terminal.getText();
@@ -1354,15 +1457,6 @@ public class ASM8088Program<T extends ASM8088Instruction> extends Interpreter<T>
                 return Integer.toString(parseNumber(text));
             }
 
-            if (node.getParent() instanceof asm8088Parser.MemoryContext) {
-                if (type == asm8088Parser.LPAREN) {
-                    return "[";
-                }
-                if (type == asm8088Parser.RPAREN) {
-                    return "]";
-                }
-            }
-
             return text;
         }
 
@@ -1373,6 +1467,36 @@ public class ASM8088Program<T extends ASM8088Instruction> extends Interpreter<T>
         }
 
         return builder.toString();
+    }
+
+    /**
+     * Normalizes any bracketed or parenthesized memory operand into canonical {@code [expression]} form.
+     */
+    private static String normalizedMemory(asm8088Parser.MemoryContext mem)
+    {
+        if (mem.memoryExpression() != null) {
+            return "[" + normalizedText(mem.memoryExpression()) + "]";
+        }
+
+        StringBuilder inner = new StringBuilder();
+
+        for (asm8088Parser.RegisterContext reg : mem.register())
+        {
+            if (inner.length() > 0) {
+                inner.append("+");
+            }
+            inner.append(reg.getText().toUpperCase());
+        }
+
+        if (mem.expr() != null) {
+            String prefix = normalizedText(mem.expr());
+            if (inner.length() > 0 && !prefix.startsWith("+") && !prefix.startsWith("-")) {
+                inner.append("+");
+            }
+            inner.append(prefix);
+        }
+
+        return "[" + inner + "]";
     }
 
     /**

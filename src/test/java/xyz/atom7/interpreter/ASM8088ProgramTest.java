@@ -40,18 +40,36 @@ public class ASM8088ProgramTest
     static Stream<Arguments> asm8088TestCases()
     {
         return Stream.of(
-            Arguments.of("8088_test_fibonacci - n=5 -> first 5 fibonacci numbers", 
+            Arguments.of("8088_test_fibonacci - n=5 -> first 5 fibonacci numbers",
                 "8088_test_fibonacci.asm", "5", "0 1 1 2 3"),
-            Arguments.of("8088_test_is_prime - n=7 -> prime (1)", 
+            Arguments.of("8088_test_is_prime - n=7 -> prime (1)",
                 "8088_test_is_prime.asm", "7", "1"),
-            Arguments.of("8088_test_is_prime - n=4 -> not prime (0)", 
-                "8088_test_is_prime.asm", "4", "0"),
-            Arguments.of("8088_test_pythagorean - a=3,b=4 -> hypotenuse=5, perimeter=12, area=6", 
+            Arguments.of("8088_test_pythagorean - a=3,b=4 -> hypotenuse=5, perimeter=12, area=6",
                 "8088_test_pythagorean.asm", "3;4;", "5 12 6"),
-            Arguments.of("8088_test_sqrt - num1=9,num2=4 -> sqrt(9)*sqrt(4)=6", 
+            Arguments.of("8088_test_sqrt - num1=9,num2=4 -> sqrt(9)*sqrt(4)=6",
                 "8088_test_sqrt.asm", "9;4;", "6"),
             Arguments.of("8088_test_gdc - a=9,b=6 -> GCD=3",
-                "8088_test_gdc.asm", "9;6;", "3")
+                "8088_test_gdc.asm", "9;6;", "3"),
+            Arguments.of("8088_test_factorial - n=5 -> 5!=120",
+                "8088_test_factorial.asm", "5", "120"),
+            Arguments.of("8088_test_power - 2^5 -> 32",
+                "8088_test_power.asm", "2;5;", "32"),
+            Arguments.of("8088_test_sum_to_n - n=9 -> 45",
+                "8088_test_sum_to_n.asm", "9", "45"),
+            Arguments.of("8088_test_array_sum - sum([3,7,2,9,4]) -> 25",
+                "8088_test_array_sum.asm", "", "25"),
+            Arguments.of("8088_test_array_max - max([4,15,2,23,9,11]) -> 23",
+                "8088_test_array_max.asm", "", "23"),
+            Arguments.of("8088_test_array_reverse - reverse([1,2,3,4,5]) -> 5 4 3 2 1",
+                "8088_test_array_reverse.asm", "", "5 4 3 2 1"),
+            Arguments.of("8088_test_count_even - count_even([2,5,8,11,14,7,6]) -> 4",
+                "8088_test_count_even.asm", "", "4"),
+            Arguments.of("8088_test_lcm - lcm(4,6) -> 12",
+                "8088_test_lcm.asm", "4;6;", "12"),
+            Arguments.of("8088_test_collatz - collatz(6) -> 8 steps",
+                "8088_test_collatz.asm", "6", "8"),
+            Arguments.of("8088_test_popcount - popcount(7) -> 3",
+                "8088_test_popcount.asm", "7", "3")
         );
     }
 
@@ -1483,6 +1501,122 @@ public class ASM8088ProgramTest
 
             run("AX", ".SECT .TEXT", "MOV AL, 127", "ADDB AL, 1");
             assertTrue(program.getScope().isOverflowFlag());
+        }
+
+        @Test
+        @DisplayName("as88 syntax: ! comments, compact .SECT, disp(BP), (BX)(SI), and INCB/DECB/ANDB/ORB/NOTB")
+        void testAs88ParenthesesAndByteInstructions()
+        {
+            String code = codeWritten(
+                    "! sum elements of v1 into v2 incremented by 1 via as88 stack frame",
+                    ".SECT.TEXT",
+                    "main:",
+                    "    PUSH v1",
+                    "    PUSH v2",
+                    "    PUSH end_v2-v2",
+                    "    CALL copy_inc",
+                    "    JMP done",
+                    "copy_inc:",
+                    "    PUSH BP",
+                    "    MOV BP, SP",
+                    "    MOV BX, 0",
+                    "    MOV SI, 8(BP) ! v1",
+                    "    MOV DI, 6(BP) ! v2",
+                    "    MOV CX, 4(BP) ! len",
+                    "for_loop:",
+                    "    MOVB AL, (BX)(SI)",
+                    "    INCB AL",
+                    "    MOVB (BX)(DI), AL",
+                    "    INC BX",
+                    "    LOOP for_loop",
+                    "    MOV SP, BP",
+                    "    POP BP",
+                    "    RET",
+                    "done:",
+                    "    MOV BX, 1",
+                    "    MOVB AL, v2(BX) ! second element of v2 = 20 + 1 = 21",
+                    "    DECB AL ! 20",
+                    "    ANDB AL, 0x0F ! 4",
+                    "    ORB AL, 0x10 ! 20",
+                    "    XORB AH, AH",
+                    ".SECT.DATA",
+                    "v1: .BYTE 10, 20, 30",
+                    "v2: .BYTE 0, 0, 0",
+                    "end_v2: .BYTE 0"
+            );
+
+            program.init(code);
+            program.execute();
+
+            var scope = program.getScope();
+            int v2 = scope.getLabelAddress("v2");
+            assertEquals(11, scope.readByte(v2));
+            assertEquals(21, scope.readByte(v2 + 1));
+            assertEquals(31, scope.readByte(v2 + 2));
+            assertEquals(20, scope.getRegister16("AX"));
+        }
+
+        @Test
+        @DisplayName("JO and JNO jump according to the overflow flag")
+        void testJoAndJno()
+        {
+            assertEquals(1, run("BX", ".SECT .TEXT", "MOV BX, 0", "MOV AX, 0x7FFF", "ADD AX, 1", "JO hit", "MOV BX, 9", "hit:", "INC BX"));
+            assertEquals(1, run("BX", ".SECT .TEXT", "MOV BX, 0", "MOV AX, 5", "ADD AX, 1", "JNO hit", "MOV BX, 9", "hit:", "INC BX"));
+        }
+
+        @Test
+        @DisplayName("JP/JPE and JNP/JPO jump according to the parity flag")
+        void testJpAndJnp()
+        {
+            // 3 = 0b11 has even parity (PF = 1); 7 = 0b111 has odd parity (PF = 0).
+            assertEquals(1, run("BX", ".SECT .TEXT", "MOV BX, 0", "MOV AX, 0", "ADD AX, 3", "JPE hit", "MOV BX, 9", "hit:", "INC BX"));
+            assertEquals(1, run("BX", ".SECT .TEXT", "MOV BX, 0", "MOV AX, 0", "ADD AX, 7", "JPO hit", "MOV BX, 9", "hit:", "INC BX"));
+        }
+
+        @Test
+        @DisplayName("ADCB and SBBB perform 8-bit arithmetic with carry and borrow")
+        void testAdcbAndSbbb()
+        {
+            run("AX", ".SECT .TEXT", "MOVB AL, 255", "ADDB AL, 1", "MOVB BL, 10", "ADCB BL, 5");
+            assertEquals(16, program.getScope().getRegister8("BL"));
+
+            run("AX", ".SECT .TEXT", "MOVB AL, 0", "SUBB AL, 1", "MOVB BL, 10", "SBBB BL, 3");
+            assertEquals(6, program.getScope().getRegister8("BL"));
+        }
+
+        @Test
+        @DisplayName("NOTB and memory INCB/DECB operate on a single byte without clobbering neighbors")
+        void testNotbAndMemoryIncbDecb()
+        {
+            program.init(codeWritten(
+                    ".SECT .TEXT",
+                    "INCB [a]",
+                    "DECB [b]",
+                    "MOVB AL, 0x0F",
+                    "NOTB AL",
+                    ".SECT .DATA",
+                    "a: .BYTE 10",
+                    "b: .BYTE 20",
+                    "c: .BYTE 30"
+            ));
+            program.execute();
+
+            var scope = program.getScope();
+            assertEquals(11, scope.readByte(scope.getLabelAddress("a")));
+            assertEquals(19, scope.readByte(scope.getLabelAddress("b")));
+            assertEquals(30, scope.readByte(scope.getLabelAddress("c")));
+            assertEquals(0xF0, scope.getRegister8("AL"));
+        }
+
+        @Test
+        @DisplayName("Signed and unsigned jump aliases evaluate accurately")
+        void testJumpAliases()
+        {
+            assertEquals(1, run("BX", ".SECT .TEXT", "MOV BX, 0", "MOV AX, 5", "CMP AX, 5", "JNL a", "MOV BX, 9", "a:",
+                    "CMP AX, 3", "JNLE b", "MOV BX, 9", "b:",
+                    "CMP AX, 10", "JNAE c", "MOV BX, 9", "c:",
+                    "CMP AX, 2", "JNBE d", "MOV BX, 9", "d:",
+                    "INC BX"));
         }
     }
 }

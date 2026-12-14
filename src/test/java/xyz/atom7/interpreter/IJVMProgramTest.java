@@ -69,11 +69,23 @@ public class IJVMProgramTest
             Arguments.of("ijvm_test_2_(30-04-2021) - x=1,y=3 -> 2", 
                 "ijvm_test_2_(30-04-2021).jas", "1,3", "2"),
                 
-            Arguments.of("ijvm_test_3_(30-04-2021) - x=1,y=2,z=3 -> 4", 
+            Arguments.of("ijvm_test_3_(30-04-2021) - x=1,y=2,z=3 -> 4",
                 "ijvm_test_3_(30-04-2021).jas", "1,2,3", "4"),
-                
-            Arguments.of("ijvm_test_3_(8-05-2024) - x=1,y=2,z=3 -> 11", 
-                "ijvm_test_3_(8-05-2024).jas", "1,2,3", "11")
+
+            Arguments.of("ijvm_test_3_(8-05-2024) - x=1,y=2,z=3 -> 11",
+                "ijvm_test_3_(8-05-2024).jas", "1,2,3", "11"),
+
+            Arguments.of("ijvm_test_Tanenbaum_(16-02-1999) - self-test -> OK",
+                "ijvm_test_Tanenbaum_(16-02-1999).jas", "", "OK"),
+
+            Arguments.of("ijvm_test_factorial - n=5 -> 120",
+                "ijvm_test_factorial.jas", "5", "120"),
+
+            Arguments.of("ijvm_test_fibonacci - n=7 -> 13",
+                "ijvm_test_fibonacci.jas", "7", "13"),
+
+            Arguments.of("ijvm_test_gcd - gcd(48, 18) -> 6",
+                "ijvm_test_gcd.jas", "48,18", "6")
         );
     }
 
@@ -147,55 +159,6 @@ public class IJVMProgramTest
 
         } catch (Exception e) {
             throw new RuntimeException("Failed to test " + fileName + ": " + e.getMessage(), e);
-        } finally {
-            // Restore original security manager
-            System.setSecurityManager(originalSecurityManager);
-        }
-    }
-
-    @Test
-    @DisplayName("Tanenbaum Test (no input required)")
-    void testTanenbaumExample()
-    {
-        // Custom SecurityManager to catch System.exit calls
-        SecurityManager originalSecurityManager = System.getSecurityManager();
-        System.setSecurityManager(new NoExitSecurityManager());
-        
-        try {
-            // Read the Tanenbaum test file
-            Path filePath = Paths.get("src/main/resources/examples/ijvm/ijvm_test_Tanenbaum_(16-02-1999).jas");
-            String fileContent = Files.readString(filePath);
-
-            // Capture output
-            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-            PrintStream originalOut = System.out;
-            
-            try {
-                System.setOut(new PrintStream(outputStream));
-
-                // Create and run the program
-                IJVMProgram<IJVMInstruction> testProgram = new IJVMProgram<>();
-                testProgram.init(fileContent);
-                
-                try {
-                    testProgram.execute();
-                } catch (ExitException e) {
-                    // Expected when HALT instruction calls System.exit
-                    // This is normal program termination
-                }
-
-            } finally {
-                System.setOut(originalOut);
-            }
-
-            // Get the captured output
-            String output = outputStream.toString();
-            
-            // The Tanenbaum test should output "OK" (characters 79, 75)
-            assertTrue(output.contains("OK"), "Tanenbaum test should output 'OK'. Actual output: " + output);
-
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to test Tanenbaum example: " + e.getMessage(), e);
         } finally {
             // Restore original security manager
             System.setSecurityManager(originalSecurityManager);
@@ -379,6 +342,78 @@ public class IJVMProgramTest
             assertEquals(1, stack.size());
             assertEquals(10, stack.get(0));
         }
+
+        @Test
+        @DisplayName("BIPUSH should push negative integer values")
+        void testBipushNegative()
+        {
+            var stack = runMain("BIPUSH -42");
+            assertEquals(1, stack.size());
+            assertEquals(-42, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("BIPUSH should parse hexadecimal literals")
+        void testBipushHex()
+        {
+            var stack = runMain("BIPUSH 0x2A");
+            assertEquals(42, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("BIPUSH should parse octal literals")
+        void testBipushOctal()
+        {
+            var stack = runMain("BIPUSH o52");
+            assertEquals(42, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("BIPUSH 0 should push zero onto the stack")
+        void testBipushZero()
+        {
+            var stack = runMain("BIPUSH 0");
+            assertEquals(0, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("Chained DUP should produce three copies of top value")
+        void testChainedDup()
+        {
+            var stack = runMain("BIPUSH 9", "DUP", "DUP");
+            assertEquals(3, stack.size());
+            assertEquals(9, stack.get(0));
+            assertEquals(9, stack.get(1));
+            assertEquals(9, stack.get(2));
+        }
+
+        @Test
+        @DisplayName("Two consecutive SWAPs should restore stack order")
+        void testDoubleSwap()
+        {
+            var stack = runMain("BIPUSH 1", "BIPUSH 2", "SWAP", "SWAP");
+            assertEquals(1, stack.get(0));
+            assertEquals(2, stack.get(1));
+        }
+
+        @Test
+        @DisplayName("POP should preserve lower stack entries")
+        void testPopPreservesLower()
+        {
+            var stack = runMain("BIPUSH 1", "BIPUSH 2", "BIPUSH 3", "POP");
+            assertEquals(2, stack.size());
+            assertEquals(1, stack.get(0));
+            assertEquals(2, stack.get(1));
+        }
+
+        @Test
+        @DisplayName("NOP should leave the stack unchanged")
+        void testNop()
+        {
+            var stack = runMain("BIPUSH 7", "NOP", "NOP");
+            assertEquals(1, stack.size());
+            assertEquals(7, stack.get(0));
+        }
     }
     
     @Nested
@@ -472,6 +507,76 @@ public class IJVMProgramTest
             assertEquals(1, stack.size());
             assertEquals(13, stack.get(0));
         }
+
+        @Test
+        @DisplayName("IADD should add negative numbers")
+        void testIaddNegatives()
+        {
+            assertEquals(-15, runMain("BIPUSH -10", "BIPUSH -5", "IADD").get(0));
+        }
+
+        @Test
+        @DisplayName("IADD of opposite values should produce zero")
+        void testIaddToZero()
+        {
+            assertEquals(0, runMain("BIPUSH 42", "BIPUSH -42", "IADD").get(0));
+        }
+
+        @Test
+        @DisplayName("Chained IADD should sum multiple values")
+        void testIaddChained()
+        {
+            assertEquals(10, runMain("BIPUSH 1", "BIPUSH 2", "IADD", "BIPUSH 3", "IADD", "BIPUSH 4", "IADD").get(0));
+        }
+
+        @Test
+        @DisplayName("ISUB should produce negative result when top exceeds second")
+        void testIsubNegativeResult()
+        {
+            assertEquals(-7, runMain("BIPUSH 5", "BIPUSH 12", "ISUB").get(0));
+        }
+
+        @Test
+        @DisplayName("ISUB subtracting a negative value should add")
+        void testIsubNegativeSubtrahend()
+        {
+            assertEquals(15, runMain("BIPUSH 10", "BIPUSH -5", "ISUB").get(0));
+        }
+
+        @Test
+        @DisplayName("ISUB should compute second minus top")
+        void testIsubOrder()
+        {
+            assertEquals(17, runMain("BIPUSH 20", "BIPUSH 3", "ISUB").get(0));
+        }
+
+        @Test
+        @DisplayName("IAND with zero mask should yield zero")
+        void testIandZeroMask()
+        {
+            assertEquals(0, runMain("BIPUSH 0xFF", "BIPUSH 0", "IAND").get(0));
+        }
+
+        @Test
+        @DisplayName("IAND should mask hex bit patterns")
+        void testIandHexMask()
+        {
+            assertEquals(0x30, runMain("BIPUSH 0xF2", "BIPUSH 0x31", "IAND").get(0));
+        }
+
+        @Test
+        @DisplayName("IOR with zero should preserve operand")
+        void testIorIdentity()
+        {
+            assertEquals(42, runMain("BIPUSH 42", "BIPUSH 0", "IOR").get(0));
+        }
+
+        @Test
+        @DisplayName("IOR should combine disjoint nibbles")
+        void testIorDisjointNibbles()
+        {
+            assertEquals(0xFF, runMain("BIPUSH 0xF0", "BIPUSH 0x0F", "IOR").get(0));
+        }
     }
     
     @Nested
@@ -523,6 +628,74 @@ public class IJVMProgramTest
             var stack = getStackFromMain(program);
             assertEquals(1, stack.size());
             assertEquals(42, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("ISTORE should overwrite an existing local variable")
+        void testIstoreOverwrite()
+        {
+            var stack = runMain(".var", "x", ".end-var", "BIPUSH 1", "ISTORE x", "BIPUSH 99", "ISTORE x", "ILOAD x");
+            assertEquals(99, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("ILOAD should read a local multiple times without mutating it")
+        void testIloadMultipleTimes()
+        {
+            var stack = runMain(".var", "x", ".end-var", "BIPUSH 7", "ISTORE x", "ILOAD x", "ILOAD x", "IADD");
+            assertEquals(14, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("Multiple local variables should store independent values")
+        void testMultipleLocals()
+        {
+            var stack = runMain(".var", "x", "y", "z", ".end-var",
+                    "BIPUSH 2", "ISTORE x", "BIPUSH 5", "ISTORE y", "BIPUSH 11", "ISTORE z",
+                    "ILOAD x", "ILOAD y", "IADD", "ILOAD z", "IADD");
+            assertEquals(18, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("IINC should decrement with a negative constant")
+        void testIincNegative()
+        {
+            var stack = runMain(".var", "x", ".end-var", "BIPUSH 10", "ISTORE x", "IINC x -3", "ILOAD x");
+            assertEquals(7, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("IINC with zero should leave variable unchanged")
+        void testIincZero()
+        {
+            var stack = runMain(".var", "x", ".end-var", "BIPUSH 13", "ISTORE x", "IINC x 0", "ILOAD x");
+            assertEquals(13, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("IINC should support hexadecimal increments")
+        void testIincHex()
+        {
+            var stack = runMain(".var", "x", ".end-var", "BIPUSH 4", "ISTORE x", "IINC x 0x10", "ILOAD x");
+            assertEquals(20, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("IINC should support octal increments")
+        void testIincOctal()
+        {
+            var stack = runMain(".var", "x", ".end-var", "BIPUSH 2", "ISTORE x", "IINC x o10", "ILOAD x");
+            assertEquals(10, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("IINC should not modify the operand stack")
+        void testIincPreservesStack()
+        {
+            var stack = runMain(".var", "x", ".end-var", "BIPUSH 5", "ISTORE x", "BIPUSH 99", "IINC x 1", "ILOAD x");
+            assertEquals(2, stack.size());
+            assertEquals(99, stack.get(0));
+            assertEquals(6, stack.get(1));
         }
     }
     
@@ -628,6 +801,100 @@ public class IJVMProgramTest
             assertEquals(1, stack.size());
             assertEquals(42, stack.get(0));
         }
+
+        @Test
+        @DisplayName("IFEQ should not jump when top value is positive")
+        void testIfeqNotTakenPositive()
+        {
+            var stack = runMain("BIPUSH 1", "IFEQ skip", "BIPUSH 77", "skip:");
+            assertEquals(77, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("IFEQ should not jump when top value is negative")
+        void testIfeqNotTakenNegative()
+        {
+            var stack = runMain("BIPUSH -1", "IFEQ skip", "BIPUSH 88", "skip:");
+            assertEquals(88, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("IFLT should not jump when top value is zero")
+        void testIfltNotTakenOnZero()
+        {
+            var stack = runMain("BIPUSH 0", "IFLT neg", "BIPUSH 55", "neg:");
+            assertEquals(55, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("IFLT should not jump when top value is positive")
+        void testIfltNotTakenOnPositive()
+        {
+            var stack = runMain("BIPUSH 9", "IFLT neg", "BIPUSH 66", "neg:");
+            assertEquals(66, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("IF_ICMPEQ should not jump when values differ")
+        void testIfIcmpeqNotTaken()
+        {
+            var stack = runMain("BIPUSH 10", "BIPUSH 20", "IF_ICMPEQ eq", "BIPUSH 33", "eq:");
+            assertEquals(33, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("IF_ICMPEQ should jump when negative values are equal")
+        void testIfIcmpeqNegativeEqual()
+        {
+            var stack = runMain("BIPUSH 42", "BIPUSH -7", "BIPUSH -7", "IF_ICMPEQ eq", "BIPUSH 0", "eq:");
+            assertEquals(1, stack.size());
+            assertEquals(42, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("Backward GOTO loop should accumulate iterations")
+        void testBackwardGotoLoop()
+        {
+            var stack = runMain(".var", "n", "acc", ".end-var",
+                    "BIPUSH 5", "ISTORE n", "BIPUSH 0", "ISTORE acc",
+                    "loop:", "ILOAD n", "IFEQ done",
+                    "ILOAD acc", "ILOAD n", "IADD", "ISTORE acc",
+                    "IINC n -1", "GOTO loop",
+                    "done:", "ILOAD acc");
+            assertEquals(15, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("Nested loops should compute product 3 * 4")
+        void testNestedLoops()
+        {
+            var stack = runMain(".var", "i", "j", "acc", ".end-var",
+                    "BIPUSH 3", "ISTORE i", "BIPUSH 0", "ISTORE acc",
+                    "outer:", "ILOAD i", "IFEQ end_outer",
+                    "BIPUSH 4", "ISTORE j",
+                    "inner:", "ILOAD j", "IFEQ end_inner",
+                    "IINC acc 1", "IINC j -1", "GOTO inner",
+                    "end_inner:", "IINC i -1", "GOTO outer",
+                    "end_outer:", "ILOAD acc");
+            assertEquals(12, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("Forward and backward jumps should both resolve accurately")
+        void testForwardAndBackwardJumps()
+        {
+            var stack = runMain("GOTO init", "finish:", "BIPUSH 2", "IADD", "GOTO exit",
+                    "init:", "BIPUSH 40", "GOTO finish", "exit:");
+            assertEquals(42, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("Hyphenated label names should work in jumps")
+        void testHyphenatedLabels()
+        {
+            var stack = runMain("BIPUSH 0", "IFEQ end-if", "BIPUSH 1", "end-if:", "BIPUSH 9");
+            assertEquals(9, stack.get(0));
+        }
     }
     
     @Nested
@@ -670,6 +937,144 @@ public class IJVMProgramTest
             assertEquals(1, stack.size());
             assertEquals(12, stack.get(0));
         }
+
+        @Test
+        @DisplayName("Zero-parameter method should return its computed value")
+        void testZeroArgMethod()
+        {
+            String code = codeWritten(
+                    ".constant", "OBJREF 0", ".end-constant",
+                    ".main", "LDC_W OBJREF", "INVOKEVIRTUAL get42", ".end-main",
+                    ".method get42()", "BIPUSH 42", "IRETURN", ".end-method"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(42, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("Multi-argument method should bind arguments in push order")
+        void testMultiArgOrder()
+        {
+            String code = codeWritten(
+                    ".constant", "OBJREF 0", ".end-constant",
+                    ".main", "LDC_W OBJREF", "BIPUSH 30", "BIPUSH 7", "INVOKEVIRTUAL diff", ".end-main",
+                    ".method diff(a, b)", "ILOAD a", "ILOAD b", "ISUB", "IRETURN", ".end-method"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(23, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("Three-argument method should bind all three parameters")
+        void testThreeArgMethod()
+        {
+            String code = codeWritten(
+                    ".constant", "OBJREF 0", ".end-constant",
+                    ".main", "LDC_W OBJREF", "BIPUSH 10", "BIPUSH 20", "BIPUSH 5", "INVOKEVIRTUAL lin", ".end-main",
+                    ".method lin(a, b, c)", "ILOAD a", "ILOAD b", "IADD", "ILOAD c", "ISUB", "IRETURN", ".end-method"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(25, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("Callee local variables should be isolated from caller variables of the same name")
+        void testLocalVariableIsolation()
+        {
+            String code = codeWritten(
+                    ".constant", "OBJREF 0", ".end-constant",
+                    ".main", ".var", "x", ".end-var",
+                    "BIPUSH 10", "ISTORE x", "LDC_W OBJREF", "INVOKEVIRTUAL clobber", "POP", "ILOAD x", ".end-main",
+                    ".method clobber()", ".var", "x", ".end-var",
+                    "BIPUSH 99", "ISTORE x", "ILOAD x", "IRETURN", ".end-method"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(10, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("Mutating a parameter via IINC should not affect the caller variable")
+        void testParameterMutationIsolated()
+        {
+            String code = codeWritten(
+                    ".constant", "OBJREF 0", ".end-constant",
+                    ".main", ".var", "v", ".end-var",
+                    "BIPUSH 5", "ISTORE v", "LDC_W OBJREF", "ILOAD v", "INVOKEVIRTUAL bump", "ILOAD v", "IADD", ".end-main",
+                    ".method bump(p)", "IINC p 10", "ILOAD p", "IRETURN", ".end-method"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(20, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("Nested method calls should restore each caller frame")
+        void testNestedMethodCalls()
+        {
+            String code = codeWritten(
+                    ".constant", "OBJREF 0", ".end-constant",
+                    ".main", "LDC_W OBJREF", "BIPUSH 5", "INVOKEVIRTUAL f", ".end-main",
+                    ".method f(x)", "LDC_W OBJREF", "ILOAD x", "INVOKEVIRTUAL g", "BIPUSH 1", "IADD", "IRETURN", ".end-method",
+                    ".method g(y)", "ILOAD y", "ILOAD y", "IADD", "IRETURN", ".end-method"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(11, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("Sequential calls to different methods should combine results")
+        void testSequentialMethodCalls()
+        {
+            String code = codeWritten(
+                    ".constant", "OBJREF 0", ".end-constant",
+                    ".main",
+                    "LDC_W OBJREF", "BIPUSH 3", "INVOKEVIRTUAL dbl",
+                    "LDC_W OBJREF", "BIPUSH 4", "INVOKEVIRTUAL inc",
+                    "IADD", ".end-main",
+                    ".method dbl(a)", "ILOAD a", "DUP", "IADD", "IRETURN", ".end-method",
+                    ".method inc(a)", "ILOAD a", "BIPUSH 1", "IADD", "IRETURN", ".end-method"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(11, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("Recursive method calls should maintain isolated frames")
+        void testRecursiveSum()
+        {
+            String code = codeWritten(
+                    ".constant", "OBJREF 0", ".end-constant",
+                    ".main", "LDC_W OBJREF", "BIPUSH 5", "INVOKEVIRTUAL sum", ".end-main",
+                    ".method sum(n)",
+                    "ILOAD n", "IFEQ base",
+                    "ILOAD n", "LDC_W OBJREF", "ILOAD n", "BIPUSH 1", "ISUB", "INVOKEVIRTUAL sum", "IADD", "IRETURN",
+                    "base:", "BIPUSH 0", "IRETURN",
+                    ".end-method"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(15, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("Early IRETURN should skip trailing instructions in the method")
+        void testEarlyIReturn()
+        {
+            String code = codeWritten(
+                    ".constant", "OBJREF 0", ".end-constant",
+                    ".main", "LDC_W OBJREF", "INVOKEVIRTUAL early", ".end-main",
+                    ".method early()", "BIPUSH 7", "IRETURN", "BIPUSH 99", "IRETURN", ".end-method"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(7, getStackFromMain(program).get(0));
+        }
     }
     
     @Nested
@@ -698,6 +1103,131 @@ public class IJVMProgramTest
             var stack = getStackFromMain(program);
             assertEquals(1, stack.size());
             assertEquals(42, stack.get(0));
+        }
+
+        @Test
+        @DisplayName("LDC_W should resolve constant names case-insensitively")
+        void testLdcWCaseInsensitive()
+        {
+            String code = codeWritten(
+                    ".constant", "endline 0x3b", ".end-constant",
+                    ".main", "LDC_W ENDLINE", ".end-main"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(0x3b, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("Constant pool should support hex, octal, and negative constants")
+        void testConstantPoolNumberFormats()
+        {
+            String code = codeWritten(
+                    ".constant", "H 0x10", "O o10", "N -4", ".end-constant",
+                    ".main", "LDC_W H", "LDC_W O", "IADD", "LDC_W N", "IADD", ".end-main"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(20, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("Multiple LDC_W loads should push values in order")
+        void testMultipleConstantLoads()
+        {
+            String code = codeWritten(
+                    ".constant", "A 100", "B 30", ".end-constant",
+                    ".main", "LDC_W A", "LDC_W B", "ISUB", ".end-main"
+            );
+            program.init(code);
+            program.execute();
+            assertEquals(70, getStackFromMain(program).get(0));
+        }
+
+        @Test
+        @DisplayName("IN and OUT should read and emit single characters")
+        void testInAndOut()
+        {
+            InputStream originalIn = System.in;
+            PrintStream originalOut = System.out;
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            try {
+                System.setIn(new ByteArrayInputStream("Z\n".getBytes()));
+                System.setOut(new PrintStream(captured));
+
+                IJVMProgram<IJVMInstruction> ioProg = new IJVMProgram<>();
+                ioProg.init(codeWritten(".main", "IN", "OUT", ".end-main"));
+                ioProg.execute();
+            }
+            finally {
+                System.setIn(originalIn);
+                System.setOut(originalOut);
+            }
+            assertEquals("Z", captured.toString());
+        }
+
+        @Test
+        @DisplayName("ERR should print an error message and exit with status 1")
+        void testErrExitCode()
+        {
+            SecurityManager originalSm = System.getSecurityManager();
+            PrintStream originalOut = System.out;
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            System.setSecurityManager(new NoExitSecurityManager());
+            try {
+                System.setOut(new PrintStream(captured));
+                program.init(codeWritten(".main", "ERR", ".end-main"));
+                ExitException exit = org.junit.jupiter.api.Assertions.assertThrows(ExitException.class, program::execute);
+                assertEquals(1, exit.status);
+                assertTrue(captured.toString().contains("ERR"));
+            }
+            finally {
+                System.setOut(originalOut);
+                System.setSecurityManager(originalSm);
+            }
+        }
+
+        @Test
+        @DisplayName("HALT should print output summary and exit with status 0")
+        void testHaltExitCode()
+        {
+            SecurityManager originalSm = System.getSecurityManager();
+            PrintStream originalOut = System.out;
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            System.setSecurityManager(new NoExitSecurityManager());
+            try {
+                System.setOut(new PrintStream(captured));
+                program.init(codeWritten(".main", "BIPUSH 65", "OUT", "HALT", ".end-main"));
+                ExitException exit = org.junit.jupiter.api.Assertions.assertThrows(ExitException.class, program::execute);
+                assertEquals(0, exit.status);
+                assertTrue(captured.toString().contains("PROGRAM OUTPUT IS:"));
+            }
+            finally {
+                System.setOut(originalOut);
+                System.setSecurityManager(originalSm);
+            }
+        }
+
+        @Test
+        @DisplayName("Method area byte addresses should account for instruction sizes and 4-byte headers")
+        void testMethodAreaAddresses()
+        {
+            String code = codeWritten(
+                    ".constant", "OBJREF 0", ".end-constant",
+                    ".main", "BIPUSH 1", "LDC_W OBJREF", "HALT", ".end-main",
+                    ".method f()", "BIPUSH 2", "IRETURN", ".end-method"
+            );
+            program.init(code);
+
+            // main: BIPUSH (2) at 0, LDC_W (3) at 2, HALT (1) at 5 -> next byte 6.
+            // method f header (4 bytes): first instruction of f starts at 10.
+            var mainInstrs = program.getScopes().get(0).getInstructions();
+            var fInstrs = program.getScopes().get(1).getInstructions();
+            assertEquals(0, mainInstrs.get(0).getAddress());
+            assertEquals(2, mainInstrs.get(1).getAddress());
+            assertEquals(5, mainInstrs.get(2).getAddress());
+            assertEquals(10, fInstrs.get(0).getAddress());
+            assertEquals(12, fInstrs.get(1).getAddress());
         }
     }
 
@@ -772,6 +1302,17 @@ public class IJVMProgramTest
         var stack = getStackFromMain(program);
         assertEquals(1, stack.size());
         assertEquals(10, stack.get(0));  // Sum of 1+2+3+4 = 10
+    }
+
+    private Stack<Integer> runMain(String... bodyLines)
+    {
+        String[] full = new String[bodyLines.length + 2];
+        full[0] = ".main";
+        System.arraycopy(bodyLines, 0, full, 1, bodyLines.length);
+        full[full.length - 1] = ".end-main";
+        program.init(codeWritten(full));
+        program.execute();
+        return getStackFromMain(program);
     }
 
     private Stack<Integer> getStackFromMain(IJVMProgram<?> program)

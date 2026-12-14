@@ -4,1126 +4,1111 @@ import lombok.Getter;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.tree.ParseTree;
+import org.antlr.v4.runtime.tree.TerminalNode;
+import org.jetbrains.annotations.Nullable;
 import xyz.atom7.api.parser.semantic.SemanticError;
 import xyz.atom7.api.parser.semantic.SemanticWarning;
 import xyz.atom7.parser.IJVMParser;
 import xyz.atom7.parser.IJVMParserBaseVisitor;
+import xyz.atom7.parser.ijvm.semantic.IJVMSymbolTable.ConstantEntry;
+import xyz.atom7.parser.ijvm.semantic.IJVMSymbolTable.LabelEntry;
+import xyz.atom7.parser.ijvm.semantic.IJVMSymbolTable.MethodEntry;
+import xyz.atom7.parser.ijvm.semantic.IJVMSymbolTable.ScopeTable;
+import xyz.atom7.parser.ijvm.semantic.IJVMSymbolTable.VariableEntry;
 
 import java.util.*;
 
 /**
- * Semantic analyzer for IJVM that traverses the parse tree and enforces semantic rules.
+ * Multi-pass, control-flow-aware semantic analyzer for IJVM assembly programs.
+ *
+ * <p>Analysis proceeds in three passes:</p>
+ * <ol>
+ *   <li>Collect global {@code .constant} entries and {@code .method} signatures (checking
+ *       duplicate names, reserved {@code main} name, duplicate parameters, and integer formats).</li>
+ *   <li>Validate {@code .var} block placement/uniqueness and collect local variables and labels
+ *       in {@code .main} and every {@code .method}.</li>
+ *   <li>Validate every instruction's operands and symbol references, then run CFG reachability,
+ *       return-path verification, definite-assignment dataflow, and minimum stack-depth dataflow,
+ *       followed by unused-symbol warnings.</li>
+ * </ol>
  */
 public class IJVMSemanticAnalyzer extends IJVMParserBaseVisitor<Void>
 {
-    /**
-     * Symbol table to track declarations
-     */
+    private static final int MAX_STACK_TRACK = 10_000;
+    private static final int MAX_LOCAL_SLOTS = 255;
+
+    private static final class BlockUnit
+    {
+        final String name;
+        final boolean isMain;
+        final ParserRuleContext blockCtx;
+        @Nullable
+        final IJVMParser.MethodDeclContext methodDecl;
+        final List<IJVMParser.StatementContext> statements;
+        final ScopeTable scopeTable;
+
+        BlockUnit(String name,
+                  boolean isMain,
+                  ParserRuleContext blockCtx,
+                  @Nullable IJVMParser.MethodDeclContext methodDecl,
+                  List<IJVMParser.StatementContext> statements,
+                  ScopeTable scopeTable)
+        {
+            this.name = name;
+            this.isMain = isMain;
+            this.blockCtx = blockCtx;
+            this.methodDecl = methodDecl;
+            this.statements = statements;
+            this.scopeTable = scopeTable;
+        }
+    }
+
+    private static final class StackEffect
+    {
+        final int pops;
+        final int pushes;
+
+        StackEffect(int pops, int pushes)
+        {
+            this.pops = pops;
+            this.pushes = pushes;
+        }
+    }
+
+    @Getter
     private final IJVMSymbolTable symbolTable;
 
-    /**
-     * List of semantic errors found during analysis
-     */
     @Getter
     private final List<SemanticError> errors;
 
-    /**
-     * List of semantic warnings found during analysis
-     */
     @Getter
     private final List<SemanticWarning> warnings;
-
-    /**
-     * Stack simulation for stack operations
-     */
-    private int stackSize;
-
-    /**
-     * Flag for the first declaration pass
-     */
-    private boolean isDeclarationPass;
-
-    /**
-     * Flag for collecting label declarations pass
-     */
-    private boolean isLabelScanPass;
-
-    /**
-     * Flag to track if instructions have started in current method/main
-     */
-    private boolean instructionsStarted;
-
-    /**
-     * Map to store methods and their labels (to handle forward references)
-     */
-    private final Map<String, Set<String>> methodLabels = new HashMap<>();
-
-    /**
-     * Current method being processed
-     */
-    private String currentMethod;
 
     public IJVMSemanticAnalyzer()
     {
         this.symbolTable = new IJVMSymbolTable();
         this.errors = new ArrayList<>();
         this.warnings = new ArrayList<>();
-        this.stackSize = 0;
-        this.isDeclarationPass = true;
-        this.isLabelScanPass = false;
-        this.instructionsStarted = false;
-        this.currentMethod = null;
     }
 
     /**
-     * Run semantic analysis on a parse tree
+     * Runs semantic analysis on an IJVM parse tree.
      *
-     * @param tree The parse tree to analyze
+     * @param tree The root parse tree ({@link IJVMParser.ProgramContext})
      */
-    public void analyze(ParseTree tree)
+    public void analyze(@Nullable ParseTree tree)
     {
-        // Clear any existing errors and warnings
         errors.clear();
         warnings.clear();
+        symbolTable.clear();
 
-        // First pass: Process declarations
-        isDeclarationPass = true;
-        isLabelScanPass = false;
-        visit(tree);
-
-        // Label scan pass: Collect all label declarations for forward references
-        isDeclarationPass = false;
-        isLabelScanPass = true;
-        visit(tree);
-
-        // Analysis pass: Check semantics
-        isDeclarationPass = false;
-        isLabelScanPass = false;
-        visit(tree);
+        if (tree instanceof IJVMParser.ProgramContext) {
+            analyzeProgram((IJVMParser.ProgramContext) tree);
+        }
+        else if (tree != null) {
+            visit(tree);
+        }
     }
 
-    /**
-     * Check if semantic analysis found any errors
-     */
     public boolean hasErrors()
     {
         return !errors.isEmpty();
     }
 
-    /**
-     * Check if semantic analysis found any warnings
-     */
     public boolean hasWarnings()
     {
         return !warnings.isEmpty();
     }
 
-    /**
-     * Add a semantic error
-     */
-    private void addError(String message, Token token)
-    {
-        errors.add(new SemanticError(message, token));
-    }
-
-    /**
-     * Add a semantic warning
-     */
-    private void addWarning(String message, Token token)
-    {
-        warnings.add(new SemanticWarning(message, token));
-    }
-
-    /**
-     * Visit the program context
-     * 
-     * @param ctx The program context
-     */
     @Override
     public Void visitProgram(IJVMParser.ProgramContext ctx)
     {
-        if (isDeclarationPass) {
-            processDeclarationPass(ctx);
-            return null;
-        }
-        
-        if (isLabelScanPass) {
-            processLabelScanPass(ctx);
-            return null;
-        }
-        
-        // Main analysis pass
-        processAnalysisPass(ctx);
+        analyzeProgram(ctx);
         return null;
     }
 
-    private void processDeclarationPass(IJVMParser.ProgramContext ctx)
+    private void analyzeProgram(IJVMParser.ProgramContext ctx)
     {
-        // First pass: Process declarations
+        // Pass 1: Global constants and method signatures
         if (ctx.constantBlock() != null) {
-            visit(ctx.constantBlock());
+            collectConstants(ctx.constantBlock());
         }
 
-        // Register all method declarations first
-        if (ctx.methodBlock() == null) {
-            return;
-        }
-        
-        for (IJVMParser.MethodBlockContext methodCtx : ctx.methodBlock()) {
-            processMethodDeclaration(methodCtx);
-        }
-    }
+        List<IJVMParser.MethodBlockContext> methodBlocks = ctx.methodBlock() != null
+                ? ctx.methodBlock()
+                : Collections.emptyList();
 
-    private void processLabelScanPass(IJVMParser.ProgramContext ctx)
-    {
-        // Scan for labels in main block
+        Set<IJVMParser.MethodBlockContext> duplicateMethodBlocks = collectMethodSignatures(methodBlocks);
+
+        // Pass 2: Per-block .var blocks, local variables, and label declarations
+        List<BlockUnit> units = new ArrayList<>();
+
         if (ctx.mainBlock() != null) {
-            currentMethod = "main";
-            methodLabels.put(currentMethod, new HashSet<>());
-            symbolTable.enterScope("main");
-            scanLabelsMain(ctx.mainBlock());
-            symbolTable.exitScope();
+            units.add(collectMainBlock(ctx.mainBlock()));
         }
 
-        // Scan for labels in all methods
-        if (ctx.methodBlock() == null) {
-            return;
-        }
-        
-        for (IJVMParser.MethodBlockContext methodCtx : ctx.methodBlock()) {
-            scanLabelsMethod(methodCtx);
-        }
-    }
-
-    private void processAnalysisPass(IJVMParser.ProgramContext ctx)
-    {
-        if (ctx.mainBlock() != null) {
-            currentMethod = "main";
-            symbolTable.enterScope("main");
-            // Reset instruction tracking for main block
-            instructionsStarted = false;
-            stackSize = 0;
-            visit(ctx.mainBlock());
-            symbolTable.exitScope();
-        }
-
-        if (ctx.methodBlock() == null) {
-            return;
-        }
-        
-        for (IJVMParser.MethodBlockContext methodCtx : ctx.methodBlock())
+        for (IJVMParser.MethodBlockContext methodBlock : methodBlocks)
         {
-            // Reset instruction tracking for each method
-            instructionsStarted = false;
-            stackSize = 0;
-            processMethodImplementation(methodCtx);
-        }
-    }
-
-    /**
-     * Process method declaration (first pass)
-     * 
-     * @param ctx The method block context
-     */
-    private void processMethodDeclaration(IJVMParser.MethodBlockContext ctx)
-    {
-        IJVMParser.MethodDeclContext methodDeclCtx = ctx.methodDecl();
-        if (methodDeclCtx == null) {
-            return;
-        }
-
-        String methodName = methodDeclCtx.ID().getText();
-
-        // Check for duplicate method declarations
-        if (symbolTable.methodExists(methodName)) {
-            addError("Method '" + methodName + "' is already defined", methodDeclCtx.ID().getSymbol());
-            return;
-        }
-
-        // Process method parameters
-        List<String> parameters = new ArrayList<>();
-        if (methodDeclCtx.paramList() == null) {
-            symbolTable.addMethod(methodName, parameters);
-            return;
-        }
-        
-        IJVMParser.ParamListContext paramListCtx = methodDeclCtx.paramList();
-
-        // Check for duplicate parameter names
-        Set<String> paramSet = new HashSet<>();
-        for (int i = 0; i < paramListCtx.ID().size(); i++)
-        {
-            String paramName = paramListCtx.ID(i).getText();
-            if (paramSet.contains(paramName)) {
-                addError("Duplicate parameter name '" + paramName + "' in method '" + methodName + "'",
-                        paramListCtx.ID(i).getSymbol());
+            if (methodBlock.methodDecl() == null || methodBlock.methodDecl().ID() == null) {
+                continue;
             }
-            else {
-                paramSet.add(paramName);
-                parameters.add(paramName);
+            boolean isDuplicate = duplicateMethodBlocks.contains(methodBlock);
+            units.add(collectMethodBlock(methodBlock, isDuplicate));
+        }
+
+        // Pass 3: Instruction validation, CFG dataflow, and unused-symbol checks
+        for (BlockUnit unit : units) {
+            analyzeBlock(unit);
+        }
+
+        reportGlobalUnusedSymbols();
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 1: Global declarations
+    // -------------------------------------------------------------------------
+
+    private void collectConstants(IJVMParser.ConstantBlockContext ctx)
+    {
+        List<IJVMParser.ConstantDeclContext> decls = ctx.constantDecl();
+        if (decls == null) {
+            return;
+        }
+
+        for (IJVMParser.ConstantDeclContext decl : decls)
+        {
+            if (decl == null || decl.ID() == null || decl.NUM() == null) {
+                continue;
+            }
+
+            String name = decl.ID().getText();
+            Token idToken = decl.ID().getSymbol();
+
+            ConstantEntry existing = symbolTable.lookupConstant(name);
+            if (existing != null) {
+                addError("Constant '" + name + "' is already defined (first defined at line " + existing.getLine() + ")",
+                        idToken);
+                continue;
+            }
+
+            Integer value = parseInteger(decl.NUM().getText());
+            if (value == null) {
+                addError("Invalid integer value '" + decl.NUM().getText() + "' for constant '" + name + "'",
+                        decl.NUM().getSymbol());
+                continue;
+            }
+
+            symbolTable.defineConstant(name, value, idToken);
+        }
+    }
+
+    private Set<IJVMParser.MethodBlockContext> collectMethodSignatures(List<IJVMParser.MethodBlockContext> methodBlocks)
+    {
+        Set<IJVMParser.MethodBlockContext> duplicates = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        for (IJVMParser.MethodBlockContext block : methodBlocks)
+        {
+            IJVMParser.MethodDeclContext decl = block.methodDecl();
+            if (decl == null || decl.ID() == null) {
+                continue;
+            }
+
+            String name = decl.ID().getText();
+            Token idToken = decl.ID().getSymbol();
+
+            if (IJVMSymbolTable.MAIN_SCOPE.equals(name)) {
+                addError("Method cannot be named 'main'", idToken);
+                duplicates.add(block);
+                continue;
+            }
+
+            MethodEntry existing = symbolTable.lookupMethod(name);
+            if (existing != null) {
+                addError("Method '" + name + "' is already defined (first defined at line " + existing.getLine() + ")",
+                        idToken);
+                duplicates.add(block);
+                continue;
+            }
+
+            MethodEntry similarCase = symbolTable.lookupMethodCaseInsensitive(name);
+            if (similarCase != null && !similarCase.getName().equals(name)) {
+                addWarning("Method '" + name + "' differs only in case from method '" + similarCase.getName()
+                        + "' (defined at line " + similarCase.getLine() + ")", idToken);
+            }
+
+            List<String> params = new ArrayList<>();
+            if (decl.paramList() != null) {
+                Set<String> seen = new HashSet<>();
+                for (TerminalNode paramNode : decl.paramList().ID())
+                {
+                    String paramName = paramNode.getText();
+                    if (!seen.add(paramName)) {
+                        addError("Duplicate parameter '" + paramName + "' in method '" + name + "'",
+                                paramNode.getSymbol());
+                    }
+                    else {
+                        params.add(paramName);
+                    }
+                }
+            }
+
+            symbolTable.defineMethod(name, params, idToken);
+        }
+
+        return duplicates;
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 2: Local variables, .var block rules, and label collection
+    // -------------------------------------------------------------------------
+
+    private BlockUnit collectMainBlock(IJVMParser.MainBlockContext ctx)
+    {
+        ScopeTable scope = symbolTable.createScope(IJVMSymbolTable.MAIN_SCOPE);
+        collectVarBlocksInOrder(ctx, scope, IJVMSymbolTable.MAIN_SCOPE);
+
+        List<IJVMParser.StatementContext> statements = ctx.statement() != null
+                ? ctx.statement()
+                : Collections.emptyList();
+        collectLabels(statements, scope);
+
+        return new BlockUnit(IJVMSymbolTable.MAIN_SCOPE, true, ctx, null, statements, scope);
+    }
+
+    private BlockUnit collectMethodBlock(IJVMParser.MethodBlockContext ctx, boolean isDuplicate)
+    {
+        IJVMParser.MethodDeclContext decl = ctx.methodDecl();
+        String methodName = decl.ID().getText();
+
+        ScopeTable scope = isDuplicate
+                ? new ScopeTable(methodName)
+                : symbolTable.createScope(methodName);
+
+        // Register parameters in declaration order (skipping duplicates already reported in Pass 1)
+        if (decl.paramList() != null) {
+            for (TerminalNode paramNode : decl.paramList().ID())
+            {
+                String paramName = paramNode.getText();
+                if (scope.lookupVariable(paramName) == null) {
+                    scope.defineVariable(paramName, true, paramNode.getSymbol());
+                }
             }
         }
 
-        // Add method to symbol table
-        symbolTable.addMethod(methodName, parameters);
+        collectVarBlocksInOrder(ctx, scope, methodName);
+
+        List<IJVMParser.StatementContext> statements = ctx.statement() != null
+                ? ctx.statement()
+                : Collections.emptyList();
+        collectLabels(statements, scope);
+
+        return new BlockUnit(methodName, false, ctx, decl, statements, scope);
     }
 
-    /**
-     * Scan for all labels in a method (label scan pass)
-     * 
-     * @param ctx The method block context
-     */
-    private void scanLabelsMethod(IJVMParser.MethodBlockContext ctx)
+    private void collectVarBlocksInOrder(ParserRuleContext blockCtx, ScopeTable scope, String blockName)
     {
-        IJVMParser.MethodDeclContext methodDeclCtx = ctx.methodDecl();
-        if (methodDeclCtx == null) {
-            return;
-        }
+        boolean seenStatement = false;
+        boolean seenVarBlock = false;
 
-        String methodName = methodDeclCtx.ID().getText();
-        currentMethod = methodName;
-        methodLabels.put(methodName, new HashSet<>());
-
-        // Enter method scope for scanning labels
-        symbolTable.enterScope(methodName);
-
-        scanLabels(ctx);
-
-        // Exit method scope
-        symbolTable.exitScope();
-    }
-
-    /**
-     * Scan for all labels in main block (label scan pass)
-     * 
-     * @param ctx The main block context
-     */
-    private void scanLabelsMain(IJVMParser.MainBlockContext ctx) {
-        scanLabels(ctx);
-    }
-
-    /**
-     * Scan for all labels in a block
-     * 
-     * @param ctx The block context
-     */
-    private <T extends ParserRuleContext> void scanLabels(T ctx)
-    {
-        List<IJVMParser.StatementContext> statements = null;
-
-        if (ctx instanceof IJVMParser.MainBlockContext) {
-            statements = ((IJVMParser.MainBlockContext) ctx).statement();
-        }
-
-        if (ctx instanceof IJVMParser.MethodBlockContext) {
-            statements = ((IJVMParser.MethodBlockContext) ctx).statement();
-        }
-
-        if (statements == null) {
-            return;
-        }
-
-        for (IJVMParser.StatementContext stmt : statements)
+        for (int i = 0; i < blockCtx.getChildCount(); i++)
         {
-            if (stmt.labelDecl() == null) {
+            ParseTree child = blockCtx.getChild(i);
+
+            if (child instanceof IJVMParser.StatementContext) {
+                seenStatement = true;
+            }
+            else if (child instanceof IJVMParser.VarBlockContext) {
+                IJVMParser.VarBlockContext varBlock = (IJVMParser.VarBlockContext) child;
+
+                if (seenStatement) {
+                    addError(".var blocks must be defined at the top of methods/main before any instructions",
+                            varBlock.getStart());
+                }
+                else if (seenVarBlock) {
+                    addError("Only one .var block is allowed per method/main block", varBlock.getStart());
+                }
+
+                seenVarBlock = true;
+                collectVarDeclarations(varBlock, scope);
+            }
+        }
+
+        if (scope.getVariableCount() > MAX_LOCAL_SLOTS) {
+            addWarning("Block '" + blockName + "' declares " + scope.getVariableCount()
+                    + " parameters/variables, exceeding the 8-bit IJVM local index limit (" + MAX_LOCAL_SLOTS + ")",
+                    blockCtx.getStart());
+        }
+    }
+
+    private void collectVarDeclarations(IJVMParser.VarBlockContext varBlock, ScopeTable scope)
+    {
+        List<IJVMParser.VarDeclContext> decls = varBlock.varDecl();
+        if (decls == null) {
+            return;
+        }
+
+        for (IJVMParser.VarDeclContext decl : decls)
+        {
+            if (decl == null || decl.ID() == null) {
+                continue;
+            }
+
+            String varName = decl.ID().getText();
+            Token token = decl.ID().getSymbol();
+            VariableEntry existing = scope.lookupVariable(varName);
+
+            if (existing != null) {
+                if (existing.isParameter()) {
+                    addError("Variable '" + varName + "' in .var block conflicts with a method parameter", token);
+                }
+                else {
+                    addError("Variable '" + varName + "' is already defined in this scope (first defined at line "
+                            + existing.getLine() + ")", token);
+                }
+                continue;
+            }
+
+            scope.defineVariable(varName, false, token);
+        }
+    }
+
+    private void collectLabels(List<IJVMParser.StatementContext> statements, ScopeTable scope)
+    {
+        for (int i = 0; i < statements.size(); i++)
+        {
+            IJVMParser.StatementContext stmt = statements.get(i);
+            if (stmt.labelDecl() == null || stmt.labelDecl().ID() == null) {
                 continue;
             }
 
             String labelName = stmt.labelDecl().ID().getText();
-            // Add to main's labels
-            methodLabels.get(currentMethod).add(labelName);
-            // Also add to symbol table
-            symbolTable.addLabel(labelName);
+            Token token = stmt.labelDecl().ID().getSymbol();
+
+            LabelEntry existing = scope.lookupLabel(labelName);
+            if (existing != null) {
+                addError("Label '" + labelName + "' is already defined in this scope (first defined at line "
+                        + existing.getLine() + ")", token);
+                continue;
+            }
+
+            scope.defineLabel(labelName, i, token);
         }
     }
 
-    /**
-     * Process method implementation (analysis pass)
-     * 
-     * @param ctx The method block context
-     */
-    private void processMethodImplementation(IJVMParser.MethodBlockContext ctx)
+    // -------------------------------------------------------------------------
+    // Pass 3: Instruction validation + CFG dataflow analysis
+    // -------------------------------------------------------------------------
+
+    private void analyzeBlock(BlockUnit unit)
     {
-        IJVMParser.MethodDeclContext methodDeclCtx = ctx.methodDecl();
-        if (methodDeclCtx == null) {
-            return;
-        }
+        List<IJVMParser.StatementContext> statements = unit.statements;
+        int n = statements.size();
 
-        String methodName = methodDeclCtx.ID().getText();
-        currentMethod = methodName;
-
-        // Enter method scope for analyzing method body
-        symbolTable.enterScope(methodName);
-
-        // Add parameters as initialized variables in the method scope
-        addParametersAsVariables(methodDeclCtx);
-
-        // First check if there are any instructions before var blocks
-        checkVarBlocksAtTopMethod(ctx);
-
-        // Process var blocks
-        processVarBlocks(ctx.varBlock());
-
-        // Now we'll consider instructions have started for later var blocks
-        instructionsStarted = true;
-
-        // Check for control flow paths that don't end with IRETURN
-        checkMethodFlowsPaths(ctx, methodDeclCtx);
-
-        // Process all statements normally
-        processStatements(ctx.statement());
-
-        // Exit method scope
-        symbolTable.exitScope();
-    }
-
-    private void addParametersAsVariables(IJVMParser.MethodDeclContext methodDeclCtx)
-    {
-        if (methodDeclCtx.paramList() == null) {
-            return;
-        }
-        
-        IJVMParser.ParamListContext paramListCtx = methodDeclCtx.paramList();
-        for (int i = 0; i < paramListCtx.ID().size(); i++)
-        {
-            String paramName = paramListCtx.ID(i).getText();
-            symbolTable.addVariable(paramName);
-            symbolTable.markVariableInitialized(paramName);
-        }
-    }
-
-    private void processStatements(List<IJVMParser.StatementContext> statements)
-    {
-        if (statements == null) {
-            return;
-        }
-        
+        // 1. Validate static operands & symbols on ALL statements (even unreachable ones)
         for (IJVMParser.StatementContext stmt : statements) {
-            visit(stmt);
-        }
-    }
-
-    /**
-     * Check all control flow paths in a method for proper IRETURN placement
-     * 
-     * @param ctx The method block context
-     * @param methodDeclCtx The method declaration context
-     */
-    private void checkMethodFlowsPaths(IJVMParser.MethodBlockContext ctx, IJVMParser.MethodDeclContext methodDeclCtx)
-    {
-        List<IJVMParser.StatementContext> statements = ctx.statement();
-        if (statements == null || statements.isEmpty()) {
-            addError("Method must end with IRETURN", methodDeclCtx.getStop());
-            return;
-        }
-
-        // Get only statements with instructions
-        List<IJVMParser.StatementContext> instructionStatements = getInstructionStatements(statements);
-
-        if (instructionStatements.isEmpty()) {
-            addError("Method must end with IRETURN", methodDeclCtx.getStop());
-            return;
-        }
-
-        checkIReturnPlacement(instructionStatements, statements, methodDeclCtx);
-        checkUnreachableCodeAfterIReturn(instructionStatements);
-    }
-
-    private List<IJVMParser.StatementContext> getInstructionStatements(List<IJVMParser.StatementContext> statements)
-    {
-        List<IJVMParser.StatementContext> instructionStatements = new ArrayList<>();
-        for (IJVMParser.StatementContext stmt : statements)
-        {
             if (stmt.instruction() != null) {
-                instructionStatements.add(stmt);
+                validateInstructionStatics(stmt.instruction(), unit);
             }
         }
-        return instructionStatements;
-    }
 
-    private void checkIReturnPlacement(List<IJVMParser.StatementContext> instructionStatements, 
-                                     List<IJVMParser.StatementContext> allStatements,
-                                     IJVMParser.MethodDeclContext methodDeclCtx)
-    {
-        IJVMParser.StatementContext lastInstrStmt = instructionStatements.get(instructionStatements.size() - 1);
-        boolean lastIsIReturn = hasIReturn(lastInstrStmt);
-
-        if (lastIsIReturn) {
+        if (n == 0) {
+            if (!unit.isMain && unit.methodDecl != null) {
+                addError("Method must end with IRETURN", unit.methodDecl.getStop());
+            }
+            reportBlockUnusedSymbols(unit.scopeTable);
             return;
         }
 
-        // Check if there are labels that end with IRETURN
-        boolean foundReturnInLabel = false;
-        for (IJVMParser.StatementContext stmt : allStatements)
+        // 2. Build CFG edges (nodes 0..n-1, synthetic EXIT node = n)
+        int[][] successors = buildControlFlowGraph(statements, unit.scopeTable);
+
+        // 3. Reachability analysis
+        boolean[] reachable = new boolean[n];
+        boolean exitReachable = computeReachability(successors, n, reachable);
+
+        reportUnreachableCode(statements, reachable);
+
+        // 4. Verify IRETURN paths in methods
+        if (!unit.isMain && unit.methodDecl != null) {
+            verifyMethodReturnPaths(unit, reachable, exitReachable);
+        }
+
+        // 5. Definite-assignment dataflow (forward MUST analysis over reachable nodes)
+        BitSet[] inInit = computeDefiniteAssignment(statements, successors, unit.scopeTable, reachable);
+        checkVariableInitialization(statements, unit.scopeTable, reachable, inInit);
+
+        // 6. Minimum stack-depth dataflow (forward analysis over reachable nodes)
+        int[] inDepth = computeMinStackDepth(statements, successors, reachable);
+        checkStackUnderflow(statements, reachable, inDepth);
+
+        // 7. Block-local unused labels and variables
+        reportBlockUnusedSymbols(unit.scopeTable);
+    }
+
+    private void validateInstructionStatics(IJVMParser.InstructionContext ctx, BlockUnit unit)
+    {
+        ScopeTable scope = unit.scopeTable;
+
+        if (ctx.zeroArgInstr() != null) {
+            if (ctx.zeroArgInstr().IRETURN() != null && unit.isMain) {
+                addError("IRETURN cannot be used in .main block", ctx.zeroArgInstr().IRETURN().getSymbol());
+            }
+            return;
+        }
+
+        if (ctx.byteArgInstr() != null) {
+            IJVMParser.ByteArgInstrContext byteCtx = ctx.byteArgInstr();
+            String op = byteCtx.BIPUSH() != null ? "BIPUSH" : "IINC";
+
+            if (byteCtx.NUM() != null) {
+                String raw = byteCtx.NUM().getText();
+                Integer value = parseInteger(raw);
+                if (value == null) {
+                    addError("Invalid integer value '" + raw + "' for " + op, byteCtx.NUM().getSymbol());
+                }
+                else if (!isWithinByteRange(raw, value)) {
+                    addWarning("Argument " + value + " for " + op
+                            + " is outside the signed 8-bit byte range (-128..127)", byteCtx.NUM().getSymbol());
+                }
+            }
+
+            if (byteCtx.IINC() != null && byteCtx.ID() != null) {
+                VariableEntry var = resolveVariable(byteCtx.ID(), scope);
+                if (var != null) {
+                    var.markRead();
+                    var.markWritten();
+                }
+            }
+            return;
+        }
+
+        if (ctx.varArgInstr() != null) {
+            IJVMParser.VarArgInstrContext varCtx = ctx.varArgInstr();
+            VariableEntry var = resolveVariable(varCtx.ID(), scope);
+            if (var != null) {
+                if (varCtx.ILOAD() != null) {
+                    var.markRead();
+                }
+                else if (varCtx.ISTORE() != null) {
+                    var.markWritten();
+                }
+            }
+            return;
+        }
+
+        if (ctx.constantArgInstr() != null) {
+            TerminalNode idNode = ctx.constantArgInstr().ID();
+            String constName = idNode.getText();
+            ConstantEntry entry = symbolTable.lookupConstant(constName);
+
+            if (entry == null) {
+                addError(formatUndefinedConstant(constName, scope), idNode.getSymbol());
+            }
+            else {
+                symbolTable.markConstantReferenced(constName);
+            }
+            return;
+        }
+
+        if (ctx.methodArgInstr() != null) {
+            TerminalNode idNode = ctx.methodArgInstr().ID();
+            String methodName = idNode.getText();
+
+            if (IJVMSymbolTable.MAIN_SCOPE.equals(methodName)) {
+                addError("Cannot invoke 'main' with INVOKEVIRTUAL", idNode.getSymbol());
+                return;
+            }
+
+            MethodEntry entry = symbolTable.lookupMethod(methodName);
+            if (entry == null) {
+                addError(formatUndefinedMethod(methodName, scope), idNode.getSymbol());
+            }
+            else {
+                symbolTable.markMethodReferenced(methodName);
+            }
+            return;
+        }
+
+        if (ctx.jumpInstr() != null) {
+            TerminalNode idNode = ctx.jumpInstr().ID();
+            String labelName = idNode.getText();
+            LabelEntry label = scope.lookupLabel(labelName);
+
+            if (label == null) {
+                addError(formatUndefinedLabel(labelName, scope), idNode.getSymbol());
+            }
+            else {
+                label.markReferenced();
+            }
+        }
+    }
+
+    @Nullable
+    private VariableEntry resolveVariable(TerminalNode idNode, ScopeTable scope)
+    {
+        String varName = idNode.getText();
+        VariableEntry entry = scope.lookupVariable(varName);
+        if (entry != null) {
+            return entry;
+        }
+
+        addError(formatUndefinedVariable(varName, scope), idNode.getSymbol());
+        return null;
+    }
+
+    // -------------------------------------------------------------------------
+    // Control-flow graph and dataflow passes
+    // -------------------------------------------------------------------------
+
+    private int[][] buildControlFlowGraph(List<IJVMParser.StatementContext> statements, ScopeTable scope)
+    {
+        int n = statements.size();
+        int[][] successors = new int[n][];
+
+        for (int i = 0; i < n; i++)
         {
-            if (hasIReturn(stmt) && !stmt.equals(lastInstrStmt)) {
-                foundReturnInLabel = true;
-                // Change to warning if IRETURN exists in other code paths
-                addWarning("Method does not end with IRETURN in main path, but has IRETURN in other paths",
-                          methodDeclCtx.getStop());
+            IJVMParser.StatementContext stmt = statements.get(i);
+            IJVMParser.InstructionContext instr = stmt.instruction();
+
+            if (instr == null) {
+                // Label declaration falls through to the next statement
+                successors[i] = new int[] { i + 1 };
+                continue;
+            }
+
+            if (instr.zeroArgInstr() != null) {
+                IJVMParser.ZeroArgInstrContext zero = instr.zeroArgInstr();
+                if (zero.IRETURN() != null || zero.HALT() != null || zero.ERR() != null) {
+                    successors[i] = new int[0];
+                    continue;
+                }
+            }
+
+            if (instr.jumpInstr() != null) {
+                IJVMParser.JumpInstrContext jump = instr.jumpInstr();
+                LabelEntry target = scope.lookupLabel(jump.ID().getText());
+
+                if (jump.GOTO() != null) {
+                    successors[i] = target != null
+                            ? new int[] { target.getStatementIndex() }
+                            : new int[0];
+                }
+                else {
+                    successors[i] = target != null
+                            ? new int[] { i + 1, target.getStatementIndex() }
+                            : new int[] { i + 1 };
+                }
+                continue;
+            }
+
+            successors[i] = new int[] { i + 1 };
+        }
+
+        return successors;
+    }
+
+    private boolean computeReachability(int[][] successors, int n, boolean[] reachable)
+    {
+        boolean exitReachable = false;
+        Deque<Integer> queue = new ArrayDeque<>();
+        reachable[0] = true;
+        queue.add(0);
+
+        while (!queue.isEmpty())
+        {
+            int u = queue.poll();
+            for (int v : successors[u])
+            {
+                if (v == n) {
+                    exitReachable = true;
+                }
+                else if (!reachable[v]) {
+                    reachable[v] = true;
+                    queue.add(v);
+                }
+            }
+        }
+
+        return exitReachable;
+    }
+
+    private void reportUnreachableCode(List<IJVMParser.StatementContext> statements, boolean[] reachable)
+    {
+        boolean inUnreachableRun = false;
+
+        for (int i = 0; i < statements.size(); i++)
+        {
+            if (reachable[i]) {
+                inUnreachableRun = false;
+                continue;
+            }
+
+            IJVMParser.StatementContext stmt = statements.get(i);
+            if (stmt.instruction() != null && !inUnreachableRun) {
+                addWarning("Unreachable code", stmt.instruction().getStart());
+                inUnreachableRun = true;
+            }
+        }
+    }
+
+    private void verifyMethodReturnPaths(BlockUnit unit, boolean[] reachable, boolean exitReachable)
+    {
+        boolean hasReachableIReturn = false;
+
+        for (int i = 0; i < unit.statements.size(); i++)
+        {
+            if (isIReturn(unit.statements.get(i)) && reachable[i]) {
+                hasReachableIReturn = true;
                 break;
             }
         }
 
-        // If no IRETURN found anywhere, it's an error
-        if (!foundReturnInLabel) {
-            addError("Method must end with IRETURN", methodDeclCtx.getStop());
+        Token reportToken = unit.methodDecl != null ? unit.methodDecl.getStop() : unit.blockCtx.getStart();
+
+        if (exitReachable) {
+            if (!hasReachableIReturn) {
+                addError("Method must end with IRETURN", reportToken);
+            }
+            else {
+                addError("Not all control flow paths in method '" + unit.name + "' end with IRETURN", reportToken);
+            }
+        }
+        else if (!hasReachableIReturn) {
+            addWarning("Method '" + unit.name + "' never executes IRETURN", reportToken);
         }
     }
 
-    private void checkUnreachableCodeAfterIReturn(List<IJVMParser.StatementContext> instructionStatements)
+    private BitSet[] computeDefiniteAssignment(List<IJVMParser.StatementContext> statements,
+                                               int[][] successors,
+                                               ScopeTable scope,
+                                               boolean[] reachable)
     {
-        for (int i = 0; i < instructionStatements.size() - 1; i++)
-        {
-            IJVMParser.StatementContext stmt = instructionStatements.get(i);
-            if (hasIReturn(stmt)) {
-                // Only warn about code after IRETURN if there's no jump instruction before it
-                // because it might be in a conditional branch
-                IJVMParser.StatementContext nextStmt = instructionStatements.get(i + 1);
-                addWarning("Potentially unreachable code after IRETURN", nextStmt.getStart());
+        int n = statements.size();
+        int varCount = scope.getVariableCount();
+        BitSet[] inInit = new BitSet[n];
+
+        if (varCount == 0) {
+            return inInit;
+        }
+
+        BitSet entryInit = new BitSet(varCount);
+        for (VariableEntry entry : scope.getVariables()) {
+            if (entry.isParameter()) {
+                entryInit.set(entry.getSlotIndex());
             }
         }
+
+        inInit[0] = (BitSet) entryInit.clone();
+
+        Deque<Integer> worklist = new ArrayDeque<>();
+        boolean[] inQueue = new boolean[n];
+        worklist.add(0);
+        inQueue[0] = true;
+
+        while (!worklist.isEmpty())
+        {
+            int u = worklist.poll();
+            inQueue[u] = false;
+
+            BitSet out = (BitSet) inInit[u].clone();
+            IJVMParser.InstructionContext instr = statements.get(u).instruction();
+
+            if (instr != null && instr.varArgInstr() != null && instr.varArgInstr().ISTORE() != null) {
+                VariableEntry stored = scope.lookupVariable(instr.varArgInstr().ID().getText());
+                if (stored != null) {
+                    out.set(stored.getSlotIndex());
+                }
+            }
+
+            for (int v : successors[u])
+            {
+                if (v == n || !reachable[v]) {
+                    continue;
+                }
+
+                if (inInit[v] == null) {
+                    inInit[v] = (BitSet) out.clone();
+                    if (!inQueue[v]) {
+                        worklist.add(v);
+                        inQueue[v] = true;
+                    }
+                }
+                else {
+                    BitSet before = (BitSet) inInit[v].clone();
+                    inInit[v].and(out);
+                    if (!inInit[v].equals(before) && !inQueue[v]) {
+                        worklist.add(v);
+                        inQueue[v] = true;
+                    }
+                }
+            }
+        }
+
+        return inInit;
     }
 
-    /**
-     * Check if var blocks are at the top
-     * 
-     * @param ctx The block context
-     */
-    private <T extends ParserRuleContext> void checkVarBlocksAtTop(T ctx)
+    private void checkVariableInitialization(List<IJVMParser.StatementContext> statements,
+                                             ScopeTable scope,
+                                             boolean[] reachable,
+                                             BitSet[] inInit)
     {
-        List<IJVMParser.StatementContext> statements;
-        List<IJVMParser.VarBlockContext> varBlocks;
-
-        if (ctx instanceof IJVMParser.MethodBlockContext) {
-            var context = (IJVMParser.MethodBlockContext) ctx;
-            statements = context.statement();
-            varBlocks = context.varBlock();
-        }
-        else if (ctx instanceof IJVMParser.MainBlockContext) {
-            var context = (IJVMParser.MainBlockContext) ctx;
-            statements = context.statement();
-            varBlocks = context.varBlock();
-        }
-        else {
-            return; // not supported
-        }
-
-        if (statements == null || statements.isEmpty() || varBlocks == null || varBlocks.isEmpty()) {
-            return; // No statements or var blocks, nothing to check
-        }
-
-        // Get positions of all var blocks and instructions
-        Map<Integer, Token> varBlockPositions = new HashMap<>();
-        Map<Integer, Token> instructionPositions = new HashMap<>();
-
-        // Map var block positions
-        for (IJVMParser.VarBlockContext varBlock : varBlocks) {
-            varBlockPositions.put(varBlock.getStart().getLine(), varBlock.getStart());
-        }
-
-        // Map instruction positions
-        for (IJVMParser.StatementContext stmt : statements)
-        {
-            if (stmt.instruction() != null) {
-                instructionPositions.put(stmt.getStart().getLine(), stmt.getStart());
-            }
-        }
-
-        // Find min instruction position and min var block position
-        int minInstructionLine = getMinLine(instructionPositions);
-        int minVarBlockLine = getMinLine(varBlockPositions);
-
-        if (minInstructionLine >= minVarBlockLine) {
+        if (scope.getVariableCount() == 0) {
             return;
         }
 
-        // If any instruction comes before any var block, report error
-        checkVarBlocksAfterInstructions(varBlocks, minInstructionLine);
-    }
-
-    private int getMinLine(Map<Integer, Token> positions)
-    {
-        int minLine = Integer.MAX_VALUE;
-        for (int line : positions.keySet()) {
-            if (line < minLine) {
-                minLine = line;
-            }
-        }
-        return minLine;
-    }
-
-    private void checkVarBlocksAfterInstructions(List<IJVMParser.VarBlockContext> varBlocks, int minInstructionLine)
-    {
-        for (IJVMParser.VarBlockContext varBlock : varBlocks)
+        for (int i = 0; i < statements.size(); i++)
         {
-            Token start = varBlock.getStart();
-            if (start.getLine() > minInstructionLine) {
-                addError(".var blocks must be defined at the top of methods/main before any instructions", start);
-            }
-        }
-    }
-
-    /**
-     * Check if var blocks are at the top, before any instructions
-     * 
-     * @param ctx The method block context
-     */
-    private void checkVarBlocksAtTopMethod(IJVMParser.MethodBlockContext ctx)
-    {
-        checkVarBlocksAtTop(ctx);
-    }
-
-    /**
-     * Process var blocks
-     * 
-     * @param varBlocks The var blocks
-     */
-    private void processVarBlocks(List<IJVMParser.VarBlockContext> varBlocks)
-    {
-        if (varBlocks == null) {
-            return;
-        }
-
-        for (IJVMParser.VarBlockContext varCtx : varBlocks) {
-            visit(varCtx);
-        }
-    }
-
-    /**
-     * Check if a statement contains an IRETURN instruction
-     * 
-     * @param ctx The statement context
-     * @return True if the statement contains an IRETURN instruction, false otherwise
-     */
-    private boolean hasIReturn(IJVMParser.StatementContext ctx)
-    {
-        return  ctx != null &&
-                ctx.instruction() != null &&
-                ctx.instruction().zeroArgInstr() != null &&
-                ctx.instruction().zeroArgInstr().IRETURN() != null;
-    }
-
-    /**
-     * Check if a label exists in the current method
-     * 
-     * @param labelName The label name
-     * @return True if the label exists in the current method, false otherwise
-     */
-    private boolean labelExistsInMethod(String labelName)
-    {
-        if (currentMethod == null || !methodLabels.containsKey(currentMethod)) {
-            return false;
-        }
-        return methodLabels.get(currentMethod).contains(labelName);
-    }
-
-    /**
-     * Visit the method block context
-     * 
-     * @param ctx The method block context
-     */
-    @Override
-    public Void visitMethodBlock(IJVMParser.MethodBlockContext ctx)
-    {
-        // Handled in the multi-pass processing
-        return null;
-    }
-
-    /**
-     * Visit the constant block context
-     * 
-     * @param ctx The constant block context
-     */
-    @Override
-    public Void visitConstantBlock(IJVMParser.ConstantBlockContext ctx)
-    {
-        if (!isDeclarationPass) {
-            return null;
-        }
-
-        // Process all constant declarations
-        for (int i = 0; i < ctx.constantDecl().size(); i++)
-        {
-            IJVMParser.ConstantDeclContext constCtx = ctx.constantDecl(i);
-            if (constCtx == null) {
+            if (!reachable[i] || inInit[i] == null) {
                 continue;
             }
 
-            processConstantDeclaration(constCtx);
-        }
+            IJVMParser.InstructionContext instr = statements.get(i).instruction();
+            if (instr == null) {
+                continue;
+            }
 
-        return null;
+            if (instr.varArgInstr() != null && instr.varArgInstr().ILOAD() != null) {
+                TerminalNode idNode = instr.varArgInstr().ID();
+                VariableEntry var = scope.lookupVariable(idNode.getText());
+                if (var != null && !inInit[i].get(var.getSlotIndex())) {
+                    addError("Variable '" + var.getName() + "' may not have been initialized before use",
+                            idNode.getSymbol());
+                }
+            }
+            else if (instr.byteArgInstr() != null && instr.byteArgInstr().IINC() != null) {
+                TerminalNode idNode = instr.byteArgInstr().ID();
+                VariableEntry var = scope.lookupVariable(idNode.getText());
+                if (var != null && !inInit[i].get(var.getSlotIndex())) {
+                    addError("Variable '" + var.getName() + "' may not have been initialized before increment",
+                            idNode.getSymbol());
+                }
+            }
+        }
     }
 
-    private void processConstantDeclaration(IJVMParser.ConstantDeclContext constCtx)
+    private int[] computeMinStackDepth(List<IJVMParser.StatementContext> statements,
+                                       int[][] successors,
+                                       boolean[] reachable)
     {
-        String constName = constCtx.ID().getText();
+        int n = statements.size();
+        int[] inDepth = new int[n];
+        Arrays.fill(inDepth, Integer.MAX_VALUE);
+        inDepth[0] = 0;
 
-        // Check for duplicate constant declarations
-        if (symbolTable.symbolExists(constName)) {
-            addError("Constant '" + constName + "' is already defined", constCtx.ID().getSymbol());
-            return;
+        Deque<Integer> worklist = new ArrayDeque<>();
+        boolean[] inQueue = new boolean[n];
+        worklist.add(0);
+        inQueue[0] = true;
+
+        while (!worklist.isEmpty())
+        {
+            int u = worklist.poll();
+            inQueue[u] = false;
+
+            StackEffect effect = getStackEffect(statements.get(u));
+            int out = Math.min(MAX_STACK_TRACK, Math.max(0, inDepth[u] - effect.pops) + effect.pushes);
+
+            for (int v : successors[u])
+            {
+                if (v == n || !reachable[v]) {
+                    continue;
+                }
+
+                if (out < inDepth[v]) {
+                    inDepth[v] = out;
+                    if (!inQueue[v]) {
+                        worklist.add(v);
+                        inQueue[v] = true;
+                    }
+                }
+            }
         }
 
-        // Parse the numeric value
+        return inDepth;
+    }
+
+    private void checkStackUnderflow(List<IJVMParser.StatementContext> statements,
+                                     boolean[] reachable,
+                                     int[] inDepth)
+    {
+        for (int i = 0; i < statements.size(); i++)
+        {
+            if (!reachable[i]) {
+                continue;
+            }
+
+            IJVMParser.InstructionContext instr = statements.get(i).instruction();
+            if (instr == null) {
+                continue;
+            }
+
+            StackEffect effect = getStackEffect(statements.get(i));
+            if (inDepth[i] >= effect.pops) {
+                continue;
+            }
+
+            if (instr.methodArgInstr() != null) {
+                String methodName = instr.methodArgInstr().ID().getText();
+                addWarning("Stack underflow: Not enough values on stack for method call '" + methodName
+                        + "'. Expected " + effect.pops + " (including OBJREF), found " + inDepth[i],
+                        instr.methodArgInstr().INVOKEVIRTUAL().getSymbol());
+            }
+            else {
+                String opName = instr.getStart().getText().toUpperCase(Locale.ROOT);
+                String plural = effect.pops == 1 ? "value" : "values";
+                addWarning("Stack underflow: " + opName + " requires " + effect.pops + " " + plural
+                        + " on the stack, found " + inDepth[i], instr.getStart());
+            }
+        }
+    }
+
+    private StackEffect getStackEffect(IJVMParser.StatementContext stmt)
+    {
+        IJVMParser.InstructionContext instr = stmt.instruction();
+        if (instr == null) {
+            return new StackEffect(0, 0);
+        }
+
+        if (instr.zeroArgInstr() != null) {
+            IJVMParser.ZeroArgInstrContext z = instr.zeroArgInstr();
+            if (z.IADD() != null || z.ISUB() != null || z.IAND() != null || z.IOR() != null) {
+                return new StackEffect(2, 1);
+            }
+            if (z.SWAP() != null) {
+                return new StackEffect(2, 2);
+            }
+            if (z.DUP() != null) {
+                return new StackEffect(1, 2);
+            }
+            if (z.POP() != null || z.OUT() != null || z.IRETURN() != null) {
+                return new StackEffect(1, 0);
+            }
+            if (z.IN() != null) {
+                return new StackEffect(0, 1);
+            }
+            return new StackEffect(0, 0); // HALT, NOP, ERR
+        }
+
+        if (instr.byteArgInstr() != null) {
+            if (instr.byteArgInstr().BIPUSH() != null) {
+                return new StackEffect(0, 1);
+            }
+            return new StackEffect(0, 0); // IINC
+        }
+
+        if (instr.varArgInstr() != null) {
+            if (instr.varArgInstr().ILOAD() != null) {
+                return new StackEffect(0, 1);
+            }
+            return new StackEffect(1, 0); // ISTORE
+        }
+
+        if (instr.constantArgInstr() != null) {
+            return new StackEffect(0, 1); // LDC_W
+        }
+
+        if (instr.methodArgInstr() != null) {
+            MethodEntry method = symbolTable.lookupMethod(instr.methodArgInstr().ID().getText());
+            int required = method != null ? method.getParameterCount() + 1 : 1;
+            return new StackEffect(required, 1);
+        }
+
+        if (instr.jumpInstr() != null) {
+            IJVMParser.JumpInstrContext j = instr.jumpInstr();
+            if (j.IFEQ() != null || j.IFLT() != null) {
+                return new StackEffect(1, 0);
+            }
+            if (j.IF_ICMPEQ() != null) {
+                return new StackEffect(2, 0);
+            }
+            return new StackEffect(0, 0); // GOTO
+        }
+
+        return new StackEffect(0, 0);
+    }
+
+    private boolean isIReturn(IJVMParser.StatementContext stmt)
+    {
+        return stmt.instruction() != null
+                && stmt.instruction().zeroArgInstr() != null
+                && stmt.instruction().zeroArgInstr().IRETURN() != null;
+    }
+
+    // -------------------------------------------------------------------------
+    // Unused symbol reporting
+    // -------------------------------------------------------------------------
+
+    private void reportBlockUnusedSymbols(ScopeTable scope)
+    {
+        for (LabelEntry label : scope.getLabels()) {
+            if (!label.isReferenced()) {
+                addWarning("Label '" + label.getName() + "' is defined but never referenced",
+                        label.getDeclarationToken());
+            }
+        }
+
+        for (VariableEntry var : scope.getVariables()) {
+            if (var.isParameter()) {
+                continue;
+            }
+            if (!var.isRead() && !var.isWritten()) {
+                addWarning("Variable '" + var.getName() + "' is declared but never used",
+                        var.getDeclarationToken());
+            }
+            else if (var.isWritten() && !var.isRead()) {
+                addWarning("Variable '" + var.getName() + "' is assigned but never read",
+                        var.getDeclarationToken());
+            }
+        }
+    }
+
+    private void reportGlobalUnusedSymbols()
+    {
+        for (ConstantEntry constant : symbolTable.getConstants()) {
+            if (!constant.isReferenced()) {
+                addWarning("Constant '" + constant.getName() + "' is defined but never referenced",
+                        constant.getDeclarationToken());
+            }
+        }
+
+        for (MethodEntry method : symbolTable.getMethods()) {
+            if (!method.isReferenced()) {
+                addWarning("Method '" + method.getName() + "' is defined but never called",
+                        method.getDeclarationToken());
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Diagnostic formatting and numeric parsing helpers
+    // -------------------------------------------------------------------------
+
+    private String formatUndefinedVariable(String name, ScopeTable scope)
+    {
+        VariableEntry similar = scope.lookupVariableCaseInsensitive(name);
+        if (similar != null && !similar.getName().equals(name)) {
+            return "Variable '" + name + "' is not defined (did you mean '" + similar.getName()
+                    + "'? Variable names are case-sensitive)";
+        }
+
+        if (symbolTable.lookupConstant(name) != null) {
+            return "Symbol '" + name + "' is a constant, not a variable (use LDC_W to load constants)";
+        }
+
+        if (symbolTable.lookupMethod(name) != null) {
+            return "Symbol '" + name + "' is a method, not a variable";
+        }
+
+        if (scope.lookupLabel(name) != null) {
+            return "Symbol '" + name + "' is a label, not a variable";
+        }
+
+        return "Variable '" + name + "' is not defined";
+    }
+
+    private String formatUndefinedConstant(String name, ScopeTable scope)
+    {
+        if (scope.lookupVariable(name) != null) {
+            return "Symbol '" + name + "' is a variable, not a constant (use ILOAD to load variables)";
+        }
+
+        if (symbolTable.lookupMethod(name) != null) {
+            return "Symbol '" + name + "' is a method, not a constant";
+        }
+
+        return "Constant '" + name + "' is not defined";
+    }
+
+    private String formatUndefinedMethod(String name, ScopeTable scope)
+    {
+        MethodEntry similar = symbolTable.lookupMethodCaseInsensitive(name);
+        if (similar != null && !similar.getName().equals(name)) {
+            return "Method '" + name + "' is not defined (did you mean '" + similar.getName()
+                    + "'? Method names are case-sensitive)";
+        }
+
+        if (scope.lookupVariable(name) != null) {
+            return "Symbol '" + name + "' is a variable, not a method";
+        }
+
+        if (symbolTable.lookupConstant(name) != null) {
+            return "Symbol '" + name + "' is a constant, not a method";
+        }
+
+        return "Method '" + name + "' is not defined";
+    }
+
+    private String formatUndefinedLabel(String name, ScopeTable scope)
+    {
+        LabelEntry similar = scope.lookupLabelCaseInsensitive(name);
+        if (similar != null && !similar.getName().equals(name)) {
+            return "Label '" + name + "' is not defined in this scope (did you mean '" + similar.getName()
+                    + "'? Label names are case-sensitive)";
+        }
+
+        String otherScope = symbolTable.findLabelScopeExcluding(name, scope.getScopeName());
+        if (otherScope != null) {
+            return "Label '" + name + "' is not defined in this scope (it is defined in '" + otherScope + "')";
+        }
+
+        return "Label '" + name + "' is not defined in this scope";
+    }
+
+    /**
+     * Parses a decimal, hexadecimal ({@code 0x1A}), or octal ({@code o17}) integer literal,
+     * matching {@code Utils.parseInt}.
+     */
+    @Nullable
+    static Integer parseInteger(String text)
+    {
+        if (text == null) {
+            return null;
+        }
+
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+
         try {
-            int value = parseConstantValue(constCtx);
-            symbolTable.addConstant(constName, value);
+            if (trimmed.startsWith("0x") || trimmed.startsWith("0X")) {
+                if (trimmed.length() <= 2) {
+                    return null;
+                }
+                return Integer.parseInt(trimmed.substring(2), 16);
+            }
+
+            if (trimmed.startsWith("o") || trimmed.startsWith("O")) {
+                if (trimmed.length() <= 1) {
+                    return null;
+                }
+                return Integer.parseInt(trimmed.substring(1), 8);
+            }
+
+            return Integer.parseInt(trimmed);
         }
         catch (NumberFormatException e) {
-            addError("Invalid number format for constant '" + constName + "'", constCtx.NUM().getSymbol());
-        }
-    }
-
-    private int parseConstantValue(IJVMParser.ConstantDeclContext constCtx) throws NumberFormatException
-    {
-        String numText = constCtx.NUM().getText();
-
-        if (numText.startsWith("0x") || numText.startsWith("0X")) {
-            return Integer.parseInt(numText.substring(2), 16);
-        }
-        if (numText.startsWith("o") || numText.startsWith("O")) {
-            return Integer.parseInt(numText.substring(1), 8);
-        }
-        return Integer.parseInt(numText);
-    }
-
-    /**
-     * Visit the main block context
-     * 
-     * @param ctx The main block context
-     */
-    @Override
-    public Void visitMainBlock(IJVMParser.MainBlockContext ctx)
-    {
-        if (isLabelScanPass || isDeclarationPass) {
-            return null; // Label scanning is handled separately
-        }
-
-        // Set current method to main for proper label lookups
-        currentMethod = "main";
-        
-        // Check if var blocks are at the top
-        checkMainVarBlocksAtTopMain(ctx);
-
-        // Process var blocks first
-        processVarBlocks(ctx.varBlock());
-
-        // Mark that instructions have started
-        instructionsStarted = true;
-
-        // Process statements
-        processStatements(ctx.statement());
-
-        return null;
-    }
-
-    /**
-     * Check if var blocks in main are at the top
-     * 
-     * @param ctx The main block context
-     */
-    private void checkMainVarBlocksAtTopMain(IJVMParser.MainBlockContext ctx)
-    {
-        checkVarBlocksAtTop(ctx);
-    }
-
-    /**
-     * Visit the var block context
-     * 
-     * @param ctx The var block context
-     */
-    @Override
-    public Void visitVarBlock(IJVMParser.VarBlockContext ctx)
-    {
-        if (isDeclarationPass || isLabelScanPass) {
             return null;
         }
-
-        // Check if instructions have already started
-        if (instructionsStarted) {
-            addError(".var blocks must be defined at the top of methods/main before any instructions", ctx.getStart());
-            return null;
-        }
-
-        // Process all variable declarations
-        for (int i = 0; i < ctx.varDecl().size(); i++)
-        {
-            IJVMParser.VarDeclContext varCtx = ctx.varDecl(i);
-            if (varCtx == null) {
-                continue;
-            }
-
-            processVariableDeclaration(varCtx);
-        }
-
-        return null;
     }
 
-    private void processVariableDeclaration(IJVMParser.VarDeclContext varCtx)
+    private boolean isWithinByteRange(String rawText, int value)
     {
-        var id = varCtx.ID();
-        String varName = id.getText();
-
-        // Check for duplicate variable declarations in the current scope
-        IJVMSymbolTable.SymbolEntry existingSymbol = symbolTable.lookupSymbol(varName);
-        if (existingSymbol == null) {
-            symbolTable.addVariable(varName);
-            return;
+        String trimmed = rawText.trim();
+        if (trimmed.startsWith("0x") || trimmed.startsWith("0X")
+                || trimmed.startsWith("o") || trimmed.startsWith("O")) {
+            return value >= 0 && value <= 0xFF;
         }
-
-        // Check if the conflicting symbol is a method parameter
-        if (existingSymbol.getType() == IJVMSymbolTable.SymbolType.VARIABLE && 
-            existingSymbol.isInitialized() && 
-            currentMethod != null && 
-            !currentMethod.equals("main")) {
-            // Method parameters are added as initialized variables, so we can use this to detect conflicts
-            addError("Variable '" + varName + "' in .var block conflicts with a method parameter", id.getSymbol());
-        } else {
-            addError("Variable '" + varName + "' is already defined in this scope", id.getSymbol());
-        }
+        return value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE;
     }
 
-    /**
-     * Visit the label declaration context
-     * 
-     * @param ctx The label declaration context
-     */
-    @Override
-    public Void visitLabelDecl(IJVMParser.LabelDeclContext ctx)
+    private void addError(String message, @Nullable Token token)
     {
-        return null; // unused
+        errors.add(new SemanticError(message, token));
     }
 
-    /**
-     * Visit the var argument instruction context
-     * 
-     * @param ctx The var argument instruction context
-     */
-    @Override
-    public Void visitVarArgInstr(IJVMParser.VarArgInstrContext ctx)
+    private void addWarning(String message, @Nullable Token token)
     {
-        if (isDeclarationPass || isLabelScanPass) {
-            return null;
-        }
-
-        String varName = ctx.ID().getText();
-        IJVMSymbolTable.SymbolEntry entry = symbolTable.lookupSymbol(varName);
-
-        if (entry == null) {
-            addError("Variable '" + varName + "' is not defined", ctx.ID().getSymbol());
-            return null;
-        }
-
-        if (entry.getType() != IJVMSymbolTable.SymbolType.VARIABLE) {
-            addError("Symbol '" + varName + "' is not a variable", ctx.ID().getSymbol());
-            return null;
-        }
-
-        // Handle ILOAD/ISTORE semantics
-        if (ctx.ILOAD() != null) {
-            handleILoad(entry, varName, ctx);
-        } else if (ctx.ISTORE() != null) {
-            handleIStore(varName, ctx);
-        }
-
-        return null;
-    }
-
-    private void handleILoad(IJVMSymbolTable.SymbolEntry entry, String varName, IJVMParser.VarArgInstrContext ctx)
-    {
-        // Check if variable is initialized before loading
-        if (!entry.isInitialized()) {
-            addError("Variable '" + varName + "' may not have been initialized before use", ctx.ID().getSymbol());
-        }
-        // ILOAD pushes a value onto the stack
-        stackSize++;
-    }
-
-    private void handleIStore(String varName, IJVMParser.VarArgInstrContext ctx)
-    {
-        // ISTORE requires a value on the stack
-        if (stackSize <= 0) {
-            addWarning("Stack underflow: ISTORE requires a value on the stack", ctx.ISTORE().getSymbol());
-        } else {
-            stackSize--;
-            // Mark the variable as initialized
-            symbolTable.markVariableInitialized(varName);
-        }
-    }
-
-    /**
-     * Visit the method argument instruction context
-     * 
-     * @param ctx The method argument instruction context
-     */
-    @Override
-    public Void visitMethodArgInstr(IJVMParser.MethodArgInstrContext ctx)
-    {
-        if (isDeclarationPass || isLabelScanPass) {
-            return null;
-        }
-
-        String methodName = ctx.ID().getText();
-
-        // Check if method exists
-        if (!symbolTable.methodExists(methodName)) {
-            addError("Method '" + methodName + "' is not defined", ctx.ID().getSymbol());
-            return null;
-        }
-
-        int paramCount = symbolTable.getMethodParameterCount(methodName);
-
-        // Check if there are enough values on the stack for method parameters and object reference
-        if (stackSize < paramCount + 1) { // +1 for object reference
-            addWarning("Stack underflow: Not enough values on stack for method call '" + methodName +
-                    "'. Expected " + (paramCount + 1) + " but have " + stackSize, ctx.INVOKEVIRTUAL().getSymbol());
-            return null;
-        }
-
-        // Check if there's an object reference on the stack
-        // This is a simplified check - in a real implementation you might track the types of values on the stack
-        boolean hasObjectRef = stackSize >= paramCount + 1;
-        if (!hasObjectRef) {
-            addWarning("Object reference is required for method call '" + methodName + "'",
-                    ctx.INVOKEVIRTUAL().getSymbol());
-        }
-
-        // Adjust stack: remove params and objref, push result
-        stackSize = stackSize - paramCount - 1 + 1; // -params, -objref, +result
-
-        return null;
-    }
-
-    /**
-     * Visit the constant argument instruction context
-     * 
-     * @param ctx The constant argument instruction context
-     */
-    @Override
-    public Void visitConstantArgInstr(IJVMParser.ConstantArgInstrContext ctx)
-    {
-        if (isDeclarationPass || isLabelScanPass) {
-            return null;
-        }
-
-        String constName = ctx.ID().getText();
-        IJVMSymbolTable.SymbolEntry entry = symbolTable.lookupSymbol(constName);
-
-        if (entry == null) {
-            addError("Constant '" + constName + "' is not defined", ctx.ID().getSymbol());
-            return null;
-        }
-
-        if (entry.getType() != IJVMSymbolTable.SymbolType.CONSTANT) {
-            addError("Symbol '" + constName + "' is not a constant", ctx.ID().getSymbol());
-            return null;
-        }
-
-        // LDC_W pushes a value onto the stack
-        stackSize++;
-
-        return null;
-    }
-
-    /**
-     * Visit the jump instruction context
-     * 
-     * @param ctx The jump instruction context
-     */
-    @Override
-    public Void visitJumpInstr(IJVMParser.JumpInstrContext ctx)
-    {
-        if (isDeclarationPass || isLabelScanPass) {
-            return null;
-        }
-
-        String labelName = ctx.ID().getText();
-
-        // Check if the label exists in the current method
-        boolean labelExists = labelExistsInMethod(labelName);
-        if (!labelExists) {
-            addError("Label '" + labelName + "' is not defined in this scope", ctx.ID().getSymbol());
-        }
-
-        // Check stack requirements for conditional jumps
-        if (ctx.IFLT() != null || ctx.IFEQ() != null) {
-            handleSingleValueJump(ctx);
-        } else if (ctx.IF_ICMPEQ() != null) {
-            handleTwoValueJump(ctx);
-        }
-
-        return null;
-    }
-
-    private void handleSingleValueJump(IJVMParser.JumpInstrContext ctx)
-    {
-        if (stackSize < 1) {
-            addWarning("Stack underflow: Conditional jump requires a value on the stack",
-                    ctx.IFLT() != null ? ctx.IFLT().getSymbol() : ctx.IFEQ().getSymbol());
-        } else {
-            stackSize--; // Pop value for comparison
-        }
-    }
-
-    private void handleTwoValueJump(IJVMParser.JumpInstrContext ctx)
-    {
-        if (stackSize < 2) {
-            addWarning("Stack underflow: IF_ICMPEQ requires more (two?) values on the stack", ctx.IF_ICMPEQ().getSymbol());
-        } else {
-            stackSize -= 2; // Pop two values for comparison
-        }
-    }
-
-    /**
-     * Visit the zero-argument instruction context
-     * 
-     * @param ctx The zero-argument instruction context
-     */
-    @Override
-    public Void visitZeroArgInstr(IJVMParser.ZeroArgInstrContext ctx)
-    {
-        if (isDeclarationPass || isLabelScanPass) {
-            return null;
-        }
-
-        // Handle stack effects of zero-argument instructions
-        if (ctx.IADD() != null || ctx.ISUB() != null || ctx.IAND() != null || ctx.IOR() != null) {
-            handleBinaryOperation(ctx);
-        }
-        else if (ctx.POP() != null) {
-            handlePop(ctx);
-        }
-        else if (ctx.SWAP() != null) {
-            handleSwap(ctx);
-        }
-        else if (ctx.DUP() != null) {
-            handleDup(ctx);
-        }
-        else if (ctx.IN() != null) {
-            handleIn();
-        }
-        else if (ctx.OUT() != null) {
-            handleOut(ctx);
-        }
-        else if (ctx.IRETURN() != null) {
-            handleIReturn(ctx);
-        }
-
-        return null;
-    }
-
-    private void handleBinaryOperation(IJVMParser.ZeroArgInstrContext ctx)
-    {
-        // Binary operations require two values on the stack
-        if (stackSize < 2) {
-            addWarning("Stack underflow: Binary operation requires more (two?) values on the stack",
-                    ctx.getStart());
-        } else {
-            stackSize--; // Pop two, push one result
-        }
-    }
-
-    private void handlePop(IJVMParser.ZeroArgInstrContext ctx)
-    {
-        // POP removes one value from the stack
-        if (stackSize < 1) {
-            addWarning("Stack underflow: POP requires a value on the stack", ctx.POP().getSymbol());
-        } else {
-            stackSize--;
-        }
-    }
-
-    private void handleSwap(IJVMParser.ZeroArgInstrContext ctx)
-    {
-        // SWAP requires two values on the stack
-        if (stackSize < 2) {
-            addWarning("Stack underflow: SWAP requires more (two?) values on the stack", ctx.SWAP().getSymbol());
-        }
-        // Stack size remains the same
-    }
-
-    private void handleDup(IJVMParser.ZeroArgInstrContext ctx)
-    {
-        // DUP requires one value and adds one
-        if (stackSize < 1) {
-            addWarning("Stack underflow: DUP requires a value on the stack", ctx.DUP().getSymbol());
-        } else {
-            stackSize++;
-        }
-    }
-
-    private void handleIn()
-    {
-        // IN adds a value to the stack
-        stackSize++;
-    }
-
-    private void handleOut(IJVMParser.ZeroArgInstrContext ctx)
-    {
-        // OUT pops a value from the stack
-        if (stackSize < 1) {
-            addWarning("Stack underflow: OUT requires a value on the stack", ctx.OUT().getSymbol());
-        } else {
-            stackSize--;
-        }
-    }
-
-    private void handleIReturn(IJVMParser.ZeroArgInstrContext ctx)
-    {
-        // IRETURN requires a value on the stack
-        if (stackSize < 1) {
-            addWarning("Stack underflow: IRETURN requires a value on the stack", ctx.IRETURN().getSymbol());
-        }
-        // Reset stack after return
-        stackSize = 0;
-    }
-
-    /**
-     * Visit the byte argument instruction context
-     * 
-     * @param ctx The byte argument instruction context
-     */
-    @Override
-    public Void visitByteArgInstr(IJVMParser.ByteArgInstrContext ctx)
-    {
-        if (isDeclarationPass || isLabelScanPass) {
-            return null;
-        }
-
-        if (ctx.BIPUSH() != null) {
-            // BIPUSH pushes a byte value onto the stack
-            stackSize++;
-        }
-        else if (ctx.IINC() != null) {
-            handleIInc(ctx);
-        }
-
-        return null;
-    }
-
-    private void handleIInc(IJVMParser.ByteArgInstrContext ctx)
-    {
-        // IINC needs a valid variable
-        String varName = ctx.ID().getText();
-        IJVMSymbolTable.SymbolEntry entry = symbolTable.lookupSymbol(varName);
-
-        if (entry == null) {
-            addError("Variable '" + varName + "' is not defined", ctx.ID().getSymbol());
-            return;
-        }
-
-        if (entry.getType() != IJVMSymbolTable.SymbolType.VARIABLE) {
-            addError("Symbol '" + varName + "' is not a variable", ctx.ID().getSymbol());
-            return;
-        }
-
-        if (!entry.isInitialized()) {
-            addError("Variable '" + varName + "' may not have been initialized before increment",
-                    ctx.ID().getSymbol());
-        }
-
-        // IINC doesn't change the stack
+        warnings.add(new SemanticWarning(message, token));
     }
 }

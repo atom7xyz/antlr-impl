@@ -13,11 +13,11 @@ program: NEWLINE* line* EOF;
 
 // Lines in the program
 line
-    : labelDecl NEWLINE
-    | labelDecl statement? NEWLINE  // Label followed by optional statement
-    | assignment NEWLINE
-    | section NEWLINE
-    | statement? NEWLINE
+    : labelDecl statement? (NEWLINE | EOF)  // Label followed by optional statement
+    | assignment (NEWLINE | EOF)
+    | section (NEWLINE | EOF)
+    | statement (NEWLINE | EOF)
+    | NEWLINE
     ;
 
 // Assignment of constants/variables
@@ -49,8 +49,8 @@ mnemonic:
       // Two operand instructions (most common)
     | MOV | ADD | ADC | SUB | SBB | CMP | AND | OR | XOR
 
-      // Legacy byte instructions
-    | MOVB | ADDB | SUBB | CMPB | DIVB | XORB | MULB
+      // Byte instructions
+    | MOVB | ADDB | ADCB | SUBB | SBBB | MULB | DIVB | INCB | DECB | CMPB | ANDB | ORB | XORB | NOTB
 
       // System call
     | SYS
@@ -66,8 +66,8 @@ operandList:
 // Operand types
 operand
     : register
-    | immediate
     | memory
+    | immediate
     | expr
     ;
 
@@ -89,10 +89,14 @@ expr
     : (ID | NUM | HEX | OCT) ((PLUS | MINUS) (ID | NUM | HEX | OCT) | signedNumber)*
     ;
 
-// Memory addressing modes for 8088
+// Memory addressing modes for 8088 (bracket syntax and as88 parenthesis syntax)
 memory
-    : LBRACKET memoryExpression RBRACKET    // Standard [expression] format
-    | LPAREN memoryExpression RPAREN        // Alternative (expression) format for compatibility
+    : LBRACKET memoryExpression RBRACKET                                    // Standard [expression] format
+    | LPAREN memoryExpression RPAREN                                        // Parenthesized (expression) format
+    | expr? LPAREN register RPAREN LPAREN register RPAREN                   // as88 based-indexed: (BX)(SI), 8(BX)(SI), v1(BX)(SI)
+    | expr LPAREN register (PLUS register)? RPAREN                          // as88 offset+reg: 8(BP), -2(BP), v1(BX), 8(BX+SI)
+    | expr? LBRACKET register RBRACKET LBRACKET register RBRACKET           // Bracket based-indexed: [BX][SI], 8[BX][SI], v1[BX][SI]
+    | expr LBRACKET register (PLUS register)? RBRACKET                      // Bracket offset+reg: 8[BP], -2[BP], v1[BX], 8[BX+SI]
     ;
 
 // Memory expression inside brackets/parentheses
@@ -112,7 +116,9 @@ memoryExpression
     | ID PLUS immediate                                  // Label + offset [label+4]
     | ID MINUS immediate                                 // Label - offset [label - 4]
     | ID signedNumber                                    // Label - offset [label-4]
+    | ID PLUS register MINUS immediate                   // Label + register - offset [label+BX - 4]
     | ID PLUS register signedNumber                      // Label + register - offset [label+BX-4]
+    | register PLUS ID MINUS immediate                   // Register + label - offset [BX+label - 4]
     | register PLUS ID signedNumber                      // Register + label - offset [BX+label-4]
     | ID PLUS register                                   // Label + register [label+BX]
     | ID PLUS register PLUS immediate                    // Label + register + offset [label+BX+4]

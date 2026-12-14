@@ -77,12 +77,19 @@ RET: 'RET' | 'ret';
 
 // 8-bit instructions
 MOVB: 'MOVB' | 'movb';
-SUBB: 'SUBB' | 'subb';
-DIVB: 'DIVB' | 'divb';
-CMPB: 'CMPB' | 'cmpb';
 ADDB: 'ADDB' | 'addb';
-XORB: 'XORB' | 'xorb';
+ADCB: 'ADCB' | 'adcb';
+SUBB: 'SUBB' | 'subb';
+SBBB: 'SBBB' | 'sbbb';
 MULB: 'MULB' | 'mulb';
+DIVB: 'DIVB' | 'divb';
+INCB: 'INCB' | 'incb';
+DECB: 'DECB' | 'decb';
+CMPB: 'CMPB' | 'cmpb';
+ANDB: 'ANDB' | 'andb';
+ORB: 'ORB' | 'orb';
+XORB: 'XORB' | 'xorb';
+NOTB: 'NOTB' | 'notb';
 
 // System call and control instructions
 SYS: 'SYS' | 'sys';
@@ -135,10 +142,11 @@ NUM: '-'? [0-9]+;
 ID: [a-zA-Z_][a-zA-Z0-9_]*;
 
 // String literals for .ASCII
-STRING: '"' (~["\r\n])* '"';
+STRING: '"' ('\\' ~[\r\n] | ~["\\\r\n])* '"';
 
 // Whitespace and comments
 NEWLINE: [\r\n]+;
 WS: [ \t]+ -> skip;
 COMMENT: '//' ~[\r\n]* -> skip;
 SEMICOLON_COMMENT: ';' ~[\r\n]* -> skip;
+EXCLAMATION_COMMENT: '!' ~[\r\n]* -> skip;

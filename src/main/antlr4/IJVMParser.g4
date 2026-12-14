@@ -13,7 +13,7 @@ program: NEWLINE* constantBlock? mainBlock methodBlock* EOF;
 
 // Blocks
 constantBlock: CONSTANT (constantDecl? NEWLINE)* END_CONSTANT NEWLINE+;
-mainBlock: MAIN (varBlock | statement? NEWLINE)* END_MAIN NEWLINE+;
+mainBlock: MAIN (varBlock | statement? NEWLINE)* END_MAIN NEWLINE*;
 methodBlock: methodDecl (varBlock | statement? NEWLINE)* END_METHOD NEWLINE*;
 varBlock: VAR (varDecl? NEWLINE)* END_VAR;
 

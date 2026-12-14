@@ -346,6 +346,20 @@ public class DebugSessionTest
     }
 
     @Test
+    @DisplayName("8088 semantic errors such as standalone POP fail the session")
+    void test8088SemanticError() throws InterruptedException
+    {
+        DebugSession session = DebugSession.create("8088", ".SECT .TEXT\nPOP\n");
+
+        session.start(false);
+        StateUpdate update = awaitState(session, "FAILED", new StringBuilder());
+
+        assertNotNull(update.getMessage());
+        assertTrue(update.getMessage().contains("POP"));
+        assertTrue(update.getMessage().contains("expects 1 operand, found 0"));
+    }
+
+    @Test
     @DisplayName("HLT ends the program with the same output in CLI and session")
     void testHltParity() throws InterruptedException
     {
@@ -413,5 +427,301 @@ public class DebugSessionTest
         StateUpdate update = awaitState(session, "FINISHED", new StringBuilder());
 
         assertEquals(7, update.getExitCode());
+    }
+
+    @Test
+    @DisplayName("Creating a session with an unknown language throws IllegalArgumentException")
+    void testUnknownLanguageThrows()
+    {
+        assertThrows(IllegalArgumentException.class, () -> DebugSession.create("arm", "NOP\n"));
+    }
+
+    @Test
+    @DisplayName("getContexts returns the expected display contexts for IJVM and 8088")
+    void testGetContexts()
+    {
+        DebugSession ijvm = DebugSession.create("ijvm", ".main\nHALT\n.end-main\n");
+        DebugSession x86 = DebugSession.create("8088", ".SECT .TEXT\nHLT\n");
+
+        assertArrayEquals(new String[] { "CONSTANTS", "STACK" }, ijvm.getContexts());
+        assertArrayEquals(new String[] { "REGISTERS", "STACK", "MEMORY", "FLAGS" }, x86.getContexts());
+    }
+
+    @Test
+    @DisplayName("Starting an already started session throws IllegalStateException")
+    void testDoubleStartThrows() throws InterruptedException
+    {
+        DebugSession session = DebugSession.create("8088", ".SECT .TEXT\nHLT\n");
+        session.start(false);
+        assertThrows(IllegalStateException.class, () -> session.start(false));
+        awaitState(session, "FINISHED", new StringBuilder());
+    }
+
+    @Test
+    @DisplayName("Stopping a session before start ends it immediately as STOPPED")
+    void testStopBeforeStart() throws InterruptedException
+    {
+        DebugSession session = DebugSession.create("8088", ".SECT .TEXT\nHLT\n");
+        session.stop();
+
+        StateUpdate update = awaitState(session, "STOPPED", new StringBuilder());
+        assertTrue(update.isTerminal());
+        assertEquals(0, update.getExitCode());
+    }
+
+    @Test
+    @DisplayName("step rejects non-positive counts and calls when not paused")
+    void testStepRejections() throws InterruptedException
+    {
+        DebugSession session = DebugSession.create("8088", ".SECT .TEXT\nNOP\nHLT\n");
+        assertFalse(session.step(1));
+
+        session.start(true);
+        awaitState(session, "PAUSED", new StringBuilder());
+        assertFalse(session.step(0));
+        assertFalse(session.step(-2));
+
+        assertTrue(session.step(10));
+        awaitState(session, "FINISHED", new StringBuilder());
+        assertFalse(session.step(1));
+    }
+
+    @Test
+    @DisplayName("feed returns false once a session has terminated")
+    void testFeedAfterFinish() throws InterruptedException
+    {
+        DebugSession session = DebugSession.create("ijvm", ".main\nHALT\n.end-main\n");
+        session.start(false);
+        awaitState(session, "FINISHED", new StringBuilder());
+
+        assertFalse(session.feed("a"));
+    }
+
+    @Test
+    @DisplayName("feed rejects input exceeding the pending queue capacity")
+    void testFeedQueueLimit() throws InterruptedException
+    {
+        DebugSession session = DebugSession.create("ijvm", ".main\nIN\nOUT\nHALT\n.end-main\n");
+        session.start(false);
+        awaitState(session, "WAITING_INPUT", new StringBuilder());
+
+        String tooLong = "a".repeat(5000);
+        assertFalse(session.feed(tooLong));
+        session.stop();
+        awaitState(session, "STOPPED", new StringBuilder());
+    }
+
+    @Test
+    @DisplayName("IJVM semantic errors fail the session with diagnostics")
+    void testIjvmSemanticError() throws InterruptedException
+    {
+        DebugSession session = DebugSession.create("ijvm", ".main\nILOAD missing\nHALT\n.end-main\n");
+        session.start(false);
+
+        StateUpdate update = awaitState(session, "FAILED", new StringBuilder());
+        assertNotNull(update.getMessage());
+        assertTrue(update.getMessage().contains("missing"));
+    }
+
+    @Test
+    @DisplayName("Semantic warnings are attached to updates while execution succeeds")
+    void testSemanticWarningsPublished() throws InterruptedException
+    {
+        String code = codeWritten(
+                ".main",
+                ".var",
+                "unused_var",
+                ".end-var",
+                "HALT",
+                ".end-main"
+        );
+
+        DebugSession session = DebugSession.create("ijvm", code);
+        session.start(false);
+
+        StringBuilder collectedWarnings = new StringBuilder();
+        long deadline = System.currentTimeMillis() + TIMEOUT_MILLIS;
+        boolean finished = false;
+
+        while (System.currentTimeMillis() < deadline)
+        {
+            StateUpdate update = session.awaitUpdate(100);
+            if (update == null) {
+                continue;
+            }
+            if (update.getWarnings() != null) {
+                collectedWarnings.append(update.getWarnings());
+            }
+            if ("FINISHED".equals(update.getState())) {
+                finished = true;
+                break;
+            }
+        }
+
+        assertTrue(finished);
+        assertTrue(collectedWarnings.toString().contains("unused_var"));
+    }
+
+    @Test
+    @DisplayName("8088 runtime division by zero fails the session with line and instruction info")
+    void test8088RuntimeError() throws InterruptedException
+    {
+        String code = codeWritten(
+                ".SECT .TEXT",
+                "MOV AX, 10",
+                "MOV BX, 0",
+                "DIV BX"
+        );
+
+        DebugSession session = DebugSession.create("8088", code);
+        session.start(false);
+
+        StateUpdate update = awaitState(session, "FAILED", new StringBuilder());
+        assertNotNull(update.getMessage());
+        assertTrue(update.getMessage().contains("Runtime error"));
+        assertTrue(update.getMessage().contains("DIV"));
+    }
+
+    @Test
+    @DisplayName("8088 GETCHAR waits for input and stores character in AL")
+    void test8088GetcharInput() throws InterruptedException
+    {
+        String code = codeWritten(
+                "_GETCHAR = 117",
+                ".SECT .TEXT",
+                "PUSH _GETCHAR",
+                "SYS",
+                "HLT"
+        );
+
+        DebugSession session = DebugSession.create("8088", code);
+        session.start(false);
+        awaitState(session, "WAITING_INPUT", new StringBuilder());
+        assertTrue(session.feed("A"));
+
+        StateUpdate update = awaitState(session, "FINISHED", new StringBuilder());
+        List<String> keys = Arrays.asList(update.getDelta().getChangedKeys().split("\n"));
+        int alIndex = keys.indexOf("REGISTERS:AX.AL");
+        assertTrue(alIndex >= 0);
+        assertEquals('A', update.getDelta().getChangedValues()[alIndex]);
+    }
+
+    @Test
+    @DisplayName("8088 PRINTF syscall writes formatted output to the session")
+    void test8088PrintfOutput() throws InterruptedException
+    {
+        String code = codeWritten(
+                "_PRINTF = 127",
+                ".SECT .TEXT",
+                "PUSH 42",
+                "PUSH fmt",
+                "PUSH _PRINTF",
+                "SYS",
+                "HLT",
+                ".SECT .DATA",
+                "fmt: .ASCII \"val=%d\\0\""
+        );
+
+        DebugSession session = DebugSession.create("8088", code);
+        StringBuilder output = new StringBuilder();
+        session.start(false);
+        awaitState(session, "FINISHED", output);
+
+        assertTrue(output.toString().contains("val=42"));
+    }
+
+    @Test
+    @DisplayName("8088 debug stepping reports updated registers and flags")
+    void test8088StepRegistersAndFlags() throws InterruptedException
+    {
+        String code = codeWritten(
+                ".SECT .TEXT",
+                "MOV AX, 5",
+                "SUB AX, 5",
+                "HLT"
+        );
+
+        DebugSession session = DebugSession.create("8088", code);
+        session.start(true);
+        awaitState(session, "PAUSED", new StringBuilder());
+
+        assertTrue(session.step(2));
+        StateUpdate update = awaitState(session, "PAUSED", new StringBuilder());
+        List<String> keys = Arrays.asList(update.getDelta().getChangedKeys().split("\n"));
+        int zfIndex = keys.indexOf("FLAGS:ZF");
+        assertTrue(zfIndex >= 0);
+        assertEquals(1, update.getDelta().getChangedValues()[zfIndex]);
+
+        assertTrue(session.step(5));
+        awaitState(session, "FINISHED", new StringBuilder());
+    }
+
+    @Test
+    @DisplayName("8088 nested CALLs nest call frames under STACK")
+    void test8088NestedCallFrames() throws InterruptedException
+    {
+        String code = codeWritten(
+                ".SECT .TEXT",
+                "CALL outer",
+                "HLT",
+                "outer:",
+                "CALL inner",
+                "RET",
+                "inner:",
+                "NOP",
+                "RET"
+        );
+
+        DebugSession session = DebugSession.create("8088", code);
+        session.start(true);
+        awaitState(session, "PAUSED", new StringBuilder());
+
+        assertTrue(session.step(2));
+        StateUpdate update = awaitState(session, "PAUSED", new StringBuilder());
+        List<String> keys = Arrays.asList(update.getDelta().getChangedKeys().split("\n"));
+        assertTrue(keys.contains("STACK:outer()"));
+        assertTrue(keys.contains("STACK:outer().inner()"));
+
+        assertTrue(session.step(10));
+        awaitState(session, "FINISHED", new StringBuilder());
+    }
+
+    @Test
+    @DisplayName("8088 as88 syntax executes cleanly through DebugSession")
+    void test8088As88SyntaxSession() throws InterruptedException
+    {
+        String code = codeWritten(
+                "! as88 session test",
+                ".SECT.TEXT",
+                "MOV BX, arr",
+                "MOV SI, 1",
+                "MOVB AL, (BX)(SI)",
+                "INCB AL",
+                "HLT",
+                ".SECT.DATA",
+                "arr: .BYTE 10, 41"
+        );
+
+        DebugSession session = DebugSession.create("8088", code);
+        session.start(false);
+        StateUpdate update = awaitState(session, "FINISHED", new StringBuilder());
+
+        List<String> keys = Arrays.asList(update.getDelta().getChangedKeys().split("\n"));
+        int alIndex = keys.indexOf("REGISTERS:AX.AL");
+        assertTrue(alIndex >= 0);
+        assertEquals(42, update.getDelta().getChangedValues()[alIndex]);
+    }
+
+    @Test
+    @DisplayName("Stopping a session while WAITING_INPUT ends cleanly as STOPPED")
+    void testStopWhileWaitingInput() throws InterruptedException
+    {
+        DebugSession session = DebugSession.create("ijvm", ".main\nIN\nOUT\nHALT\n.end-main\n");
+        session.start(false);
+        awaitState(session, "WAITING_INPUT", new StringBuilder());
+
+        session.stop();
+        StateUpdate update = awaitState(session, "STOPPED", new StringBuilder());
+        assertTrue(update.isTerminal());
     }
 }

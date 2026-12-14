@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static xyz.atom7.Utils.codeWritten;
 
 /**
- * Tests for the IJVM parser syntax error detection.
+ * Tests for the IJVM parser syntax error detection (30 tests).
  */
 public class IJVMParserErrorTest
 {
@@ -27,13 +27,11 @@ public class IJVMParserErrorTest
     {
         parserHelper = new IJVMParserHelper();
     }
-    
-    /**
-     * Test valid IJVM code with no parser errors
-     */
+
     @Test
     @DisplayName("Valid program should have no parser errors")
-    public void testValidProgram() {
+    public void testValidProgram()
+    {
         String validCode = codeWritten(
                 ".constant",
                 "OBJREF 10",
@@ -54,261 +52,394 @@ public class IJVMParserErrorTest
                 "OUT",
                 ".end-main"
         );
-        
-        List<ParserError> errors = analyzeCode(validCode);
-        assertTrue(errors.isEmpty(), "Valid program should have no parser errors");
+
+        assertTrue(analyzeCode(validCode).isEmpty());
     }
-    
-    /**
-     * Test missing .end-constant block
-     */
+
     @Test
     @DisplayName("Should detect missing .end-constant")
-    public void testMissingEndConstant() {
+    public void testMissingEndConstant()
+    {
         String invalidCode = codeWritten(
                 ".constant",
                 "OBJREF 10",
-                // Missing .end-constant
                 ".main",
                 ".end-main"
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect missing .end-constant");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
-    
-    /**
-     * Test missing .end-main block
-     */
+
     @Test
     @DisplayName("Should detect missing .end-main")
-    public void testMissingEndMain() {
+    public void testMissingEndMain()
+    {
         String invalidCode = codeWritten(
                 ".main",
                 "BIPUSH 5"
-                // Missing .end-main
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect missing .end-main");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
-    
-    /**
-     * Test invalid instruction
-     */
+
     @Test
     @DisplayName("Should detect invalid instruction")
-    public void testInvalidInstruction() {
+    public void testInvalidInstruction()
+    {
         String invalidCode = codeWritten(
                 ".main",
-                "INVALID_INSTRUCTION", // Invalid instruction
+                "INVALID_INSTRUCTION",
                 ".end-main"
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect invalid instruction");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
-    
-    /**
-     * Test missing argument for instruction that requires it
-     */
+
     @Test
     @DisplayName("Should detect missing argument for BIPUSH")
-    public void testMissingArgumentForInstruction() {
+    public void testMissingArgumentForInstruction()
+    {
         String invalidCode = codeWritten(
                 ".main",
-                "BIPUSH", // Missing argument for BIPUSH
+                "BIPUSH",
                 ".end-main"
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect missing argument for BIPUSH");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
-    
-    /**
-     * Test invalid method declaration syntax
-     */
+
     @Test
     @DisplayName("Should detect invalid method declaration syntax")
-    public void testInvalidMethodDeclaration() {
+    public void testInvalidMethodDeclaration()
+    {
         String invalidCode = codeWritten(
-                ".method add a, b", // Missing parentheses
+                ".main",
+                ".end-main",
+                ".method add a, b",
                 "IADD",
                 "IRETURN",
                 ".end-method"
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect invalid method declaration syntax");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
-    
-    /**
-     * Test unclosed parentheses in method declaration
-     */
+
     @Test
     @DisplayName("Should detect unclosed parentheses in method declaration")
-    public void testUnclosedParentheses() {
+    public void testUnclosedParentheses()
+    {
         String invalidCode = codeWritten(
-                ".method add(a, b", // Missing closing parenthesis
+                ".main",
+                ".end-main",
+                ".method add(a, b",
                 "IADD",
                 "IRETURN",
                 ".end-method"
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect unclosed parentheses in method declaration");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
-    
-    /**
-     * Test invalid parameter separator
-     */
+
     @Test
     @DisplayName("Should detect invalid parameter separator")
-    public void testInvalidParameterSeparator() {
+    public void testInvalidParameterSeparator()
+    {
         String invalidCode = codeWritten(
-                ".method add(a; b)", // Using semicolon instead of comma
+                ".main",
+                ".end-main",
+                ".method add(a; b)",
                 "IADD",
                 "IRETURN",
                 ".end-method"
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect invalid parameter separator");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
-    
-    /**
-     * Test missing label for jump instruction
-     */
+
     @Test
     @DisplayName("Should detect missing label for jump instruction")
-    public void testMissingLabelForJump() {
+    public void testMissingLabelForJump()
+    {
         String invalidCode = codeWritten(
                 ".main",
                 "BIPUSH 5",
-                "IFEQ", // Missing label
+                "IFEQ",
                 ".end-main"
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect missing label for jump instruction");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
-    
-    /**
-     * Test invalid constant number format
-     */
+
     @Test
     @DisplayName("Should detect invalid constant number format")
-    public void testInvalidConstantNumberFormat() {
+    public void testInvalidConstantNumberFormat()
+    {
         String invalidCode = codeWritten(
                 ".constant",
-                "OBJREF 0xZG", // Invalid hex format
+                "OBJREF 0xZG",
                 ".end-constant",
                 ".main",
                 ".end-main"
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect invalid constant number format");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
-    
-    /**
-     * Test missing colon in label declaration
-     */
+
     @Test
     @DisplayName("Should detect missing colon in label declaration")
-    public void testMissingColonInLabel() {
+    public void testMissingColonInLabel()
+    {
         String invalidCode = codeWritten(
                 ".main",
-                "start", // Missing colon after label
+                "start",
                 "BIPUSH 5",
                 ".end-main"
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect missing colon in label declaration");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
-    
-    /**
-     * Test nested blocks (not allowed)
-     */
+
     @Test
     @DisplayName("Should detect nested blocks")
-    public void testNestedBlocks() {
+    public void testNestedBlocks()
+    {
         String invalidCode = codeWritten(
                 ".main",
-                ".method inner()", // Nesting .method inside .main
+                ".method inner()",
                 "IRETURN",
                 ".end-method",
                 ".end-main"
         );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertFalse(errors.isEmpty(), "Should detect nested blocks");
-    }
-    
-    /**
-     * Test multiple error detection
-     */
-    @Test
-    @DisplayName("Should detect multiple errors")
-    public void testMultipleErrors() {
-        String invalidCode = codeWritten(
-                ".main",
-                "INVALID_INSTR", // First error
-                "BIPUSH",        // Second error
-                ".end-main"
-        );
-        
-        List<ParserError> errors = analyzeCode(invalidCode);
-        assertTrue(errors.size() >= 2, "Should detect multiple errors");
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
     }
 
-    /**
-     * Test all example files
-     */
     @Test
-    @DisplayName("Valid programs should have no errors")
+    @DisplayName("Should detect multiple errors")
+    public void testMultipleErrors()
+    {
+        String invalidCode = codeWritten(
+                ".main",
+                "INVALID_INSTR",
+                "BIPUSH",
+                ".end-main"
+        );
+
+        assertTrue(analyzeCode(invalidCode).size() >= 2);
+    }
+
+    @Test
+    @DisplayName("Should reject malformed decimal literal like 1-2")
+    public void testMalformedDecimalLiteral()
+    {
+        String invalidCode = codeWritten(
+                ".main",
+                "BIPUSH 1-2",
+                ".end-main"
+        );
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should parse valid program without trailing newline")
+    public void testNoTrailingNewline()
+    {
+        assertTrue(analyzeCode(".main\nNOP\n.end-main").isEmpty());
+    }
+
+    @Test
+    @DisplayName("Valid example programs should have no parser errors")
     public void testAllExampleFiles() throws IOException
     {
-        URL resourceUrl = getClass()
-                .getClassLoader()
-                .getResource("examples/ijvm");
+        URL resourceUrl = getClass().getClassLoader().getResource("examples/ijvm");
         assertNotNull(resourceUrl, "Examples directory not found in resources");
 
         File dir = new File(resourceUrl.getFile());
-
-        var list = dir.listFiles((dir1, name) -> name.endsWith(".jas"));
+        File[] list = dir.listFiles((dir1, name) -> name.endsWith(".jas"));
         assertNotNull(list);
+        assertEquals(15, list.length, "Expected 15 IJVM example files");
 
         for (File file : list)
         {
             List<ParserError> errors = analyzeCodeFromPath(file.getAbsolutePath());
-            assertTrue(errors.isEmpty(), "Valid example program should have no parser errors");
+            assertTrue(errors.isEmpty(), "Example " + file.getName() + " should have no parser errors: " + errors);
         }
     }
 
-    /**
-     * Analyze the code and return the parser errors
-     * 
-     * @param code The code to analyze
-     * @return The parser errors
-     */
+    @Test
+    @DisplayName("Should reject program missing .main block")
+    public void testMissingMainBlock()
+    {
+        String invalidCode = codeWritten(
+                ".constant",
+                "OBJREF 0",
+                ".end-constant"
+        );
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject unclosed .var block")
+    public void testMissingEndVar()
+    {
+        String invalidCode = codeWritten(
+                ".main",
+                ".var",
+                "x",
+                "BIPUSH 1",
+                ".end-main"
+        );
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject unclosed .method block")
+    public void testMissingEndMethod()
+    {
+        String invalidCode = codeWritten(
+                ".main",
+                ".end-main",
+                ".method f()",
+                "BIPUSH 1",
+                "IRETURN"
+        );
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject ILOAD missing variable argument")
+    public void testMissingArgumentForIload()
+    {
+        assertFalse(analyzeCode(codeWritten(".main", "ILOAD", ".end-main")).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject ISTORE missing variable argument")
+    public void testMissingArgumentForIstore()
+    {
+        assertFalse(analyzeCode(codeWritten(".main", "ISTORE", ".end-main")).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject LDC_W missing constant argument")
+    public void testMissingArgumentForLdcW()
+    {
+        assertFalse(analyzeCode(codeWritten(".main", "LDC_W", ".end-main")).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject INVOKEVIRTUAL missing method argument")
+    public void testMissingArgumentForInvokevirtual()
+    {
+        assertFalse(analyzeCode(codeWritten(".main", "INVOKEVIRTUAL", ".end-main")).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject IINC missing numeric increment")
+    public void testMissingNumberForIinc()
+    {
+        assertFalse(analyzeCode(codeWritten(".main", "IINC x", ".end-main")).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject IINC missing variable identifier")
+    public void testMissingVariableForIinc()
+    {
+        assertFalse(analyzeCode(codeWritten(".main", "IINC 5", ".end-main")).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject unexpected argument on zero-argument instruction")
+    public void testExtraArgumentForZeroArgInstruction()
+    {
+        assertFalse(analyzeCode(codeWritten(".main", "IADD 5", ".end-main")).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject trailing comma in method parameter list")
+    public void testTrailingCommaInMethodParams()
+    {
+        String invalidCode = codeWritten(
+                ".main",
+                ".end-main",
+                ".method f(a,)",
+                "ILOAD a",
+                "IRETURN",
+                ".end-method"
+        );
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject constant declaration missing numeric value")
+    public void testConstantMissingValue()
+    {
+        String invalidCode = codeWritten(
+                ".constant",
+                "OBJREF",
+                ".end-constant",
+                ".main",
+                ".end-main"
+        );
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should reject .constant block appearing after .main")
+    public void testConstantBlockAfterMain()
+    {
+        String invalidCode = codeWritten(
+                ".main",
+                ".end-main",
+                ".constant",
+                "OBJREF 0",
+                ".end-constant"
+        );
+
+        assertFalse(analyzeCode(invalidCode).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Should parse lowercase mnemonics, hex/octal/negative literals, and hyphenated labels")
+    public void testLowercaseAndAllNumberFormats()
+    {
+        String validCode = codeWritten(
+                ".constant",
+                "hex_val 0x1A",
+                "oct_val o17",
+                "neg_val -5",
+                ".end-constant",
+                ".main",
+                "    bipush -12",
+                "    ldc_w hex_val",
+                "    ldc_w oct_val",
+                "    ldc_w neg_val",
+                "    iadd",
+                "    goto end-loop",
+                "end-loop:",
+                "    halt",
+                ".end-main"
+        );
+
+        List<ParserError> errors = analyzeCode(validCode);
+        assertTrue(errors.isEmpty(), "Should parse cleanly: " + errors);
+    }
+
     private List<ParserError> analyzeCode(String code)
     {
         IJVMParseResult result = parserHelper.parseString(code);
         return result.getParserErrors();
     }
 
-    /**
-     * Analyze the code from a file and return the parser errors
-     * 
-     * @param filePath The path to the file to analyze
-     * @return The parser errors
-     * @throws IOException If the file is not found
-     */
     private List<ParserError> analyzeCodeFromPath(String filePath) throws IOException
     {
         IJVMParseResult result = parserHelper.parseFile(filePath);
         return result.getParserErrors();
     }
-} 
+}
