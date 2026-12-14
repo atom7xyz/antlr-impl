@@ -1,12 +1,10 @@
-# This workflow will build a Java project with Maven, and cache/restore any dependencies to improve the workflow execution time
+# This workflow builds, tests, verifies, and releases the Java backend JAR with Maven.
 # For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-java-with-maven
 
 name: Java CI with Maven
 
 permissions:
-  contents: write
-  packages: write
-  actions: write
+  contents: read
 
 on:
   push:
@@ -58,67 +56,130 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
+      - name: Validate release tag matches pom.xml
+        if: github.ref_type == 'tag'
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          tag_version="${tag#v}"
+          if [[ ! "$tag_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Tag '$tag' is not a valid semver tag (expected X.Y.Z or vX.Y.Z, with optional -prerelease)"
+            exit 1
+          fi
+          maven_version=$(mvn -B help:evaluate -Dexpression=project.version -q -DforceStdout | tr -d '\r')
+          if [[ "$tag_version" != "$maven_version" ]]; then
+            echo "Release tag '$tag' (version '$tag_version') does not match pom.xml version '$maven_version'"
+            exit 1
+          fi
+          echo "Validated release tag $tag against pom.xml version $maven_version"
+
       - name: Build with Maven
         run: mvn -B package --file pom.xml -DskipTests
 
-      - name: Get version from tag
-        id: get_version
+      - name: Prepare and verify fat JAR
         run: |
-          VERSION=${GITHUB_REF#refs/tags/}
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-        if: startsWith(github.ref, 'refs/tags/')
+          shopt -s nullglob
+          maven_version=$(mvn -B help:evaluate -Dexpression=project.version -q -DforceStdout | tr -d '\r')
+          echo "Maven version: $maven_version"
 
-      - name: Get Maven version and rename JAR
-        run: |
-          # Get Maven version from pom.xml (run from root directory)
-          MAVEN_VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
-          echo "Maven version: $MAVEN_VERSION"
-          
-          cd target/
-          
-          # Find the jar-with-dependencies file and rename it
-          for jar in *-jar-with-dependencies.jar; do
-            if [[ -f "$jar" ]]; then
-              mv "$jar" "antlr-impl-$MAVEN_VERSION.jar"
-              echo "Renamed $jar to antlr-impl-$MAVEN_VERSION.jar"
-              break
+          jars=(target/*-jar-with-dependencies.jar)
+          if [[ ${#jars[@]} -ne 1 ]]; then
+            echo "Expected exactly one fat JAR in target/, found: ${jars[*]:-none}"
+            exit 1
+          fi
+
+          jar_name="antlr-impl-${maven_version}.jar"
+          rm -rf dist
+          mkdir -p dist
+          cp "${jars[0]}" "dist/${jar_name}"
+
+          # Verify required CLI, debugger bridge, and live-analyzer entry points are packaged.
+          entries=$(jar tf "dist/${jar_name}")
+          for required in \
+            xyz/atom7/Main.class \
+            xyz/atom7/bridge/DebugSession.class \
+            xyz/atom7/bridge/StateUpdate.class \
+            xyz/atom7/bridge/StateDelta.class \
+            xyz/atom7/parser/ijvm/IJVMParserHelper.class \
+            xyz/atom7/parser/asm8088/ASM8088ParserHelper.class; do
+            if ! grep -qx "$required" <<< "$entries"; then
+              echo "Missing required class in ${jar_name}: $required"
+              exit 1
             fi
           done
-          
-          # Remove all other JAR files (keep only the renamed dependencies JAR)
-          find . -name "*.jar" -not -name "antlr-impl-$MAVEN_VERSION.jar" -delete
-        if: startsWith(github.ref, 'refs/tags/')
+
+          # Smoke-test the assembled fat JAR on both architectures to verify shaded dependencies.
+          tmp_ijvm=$(mktemp --suffix=.jas)
+          tmp_8088=$(mktemp --suffix=.asm)
+          trap 'rm -f "$tmp_ijvm" "$tmp_8088"' EXIT
+
+          printf '.constant\n.end-constant\n.main\n  BIPUSH 65\n  OUT\n  HALT\n.end-main\n' > "$tmp_ijvm"
+          printf '.SECT .TEXT\n! smoke test\n  MOV AX, 7\n  HLT\n' > "$tmp_8088"
+
+          ijvm_out=$(java -jar "dist/${jar_name}" -interpret -ijvm -file "$tmp_ijvm")
+          grep -q "A" <<< "$ijvm_out" || { echo "Unexpected IJVM fat JAR output: $ijvm_out"; exit 1; }
+
+          asm_out=$(java -jar "dist/${jar_name}" -interpret -asm8088 -file "$tmp_8088")
+          grep -q "Program halted." <<< "$asm_out" || { echo "Unexpected 8088 fat JAR output: $asm_out"; exit 1; }
+
+          (
+            cd dist
+            sha256sum "${jar_name}" > "${jar_name}.sha256"
+            sha256sum -c "${jar_name}.sha256"
+          )
 
       - name: Upload JAR artifacts
         uses: actions/upload-artifact@v4
         with:
           name: maven-jars
-          path: target/antlr-impl-*.jar
+          path: dist/antlr-impl-*
+          if-no-files-found: error
 
   create-release:
     name: Create Release
     needs: [build]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
-      - name: Get version from tag
-        id: get_version
-        run: |
-          VERSION=${GITHUB_REF#refs/tags/}
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-
-      - name: Download all artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
+          name: maven-jars
           path: artifacts
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            artifacts/maven-jars/*.jar
-          name: ${{ env.VERSION }}
-          generate_release_notes: true
+      - name: Verify release artifacts
+        run: |
+          shopt -s nullglob
+          jars=(artifacts/antlr-impl-*.jar)
+          sums=(artifacts/antlr-impl-*.jar.sha256)
+          if [[ ${#jars[@]} -ne 1 || ${#sums[@]} -ne 1 ]]; then
+            echo "Expected one JAR and one .sha256 checksum, found: ${jars[*]:-none} | ${sums[*]:-none}"
+            exit 1
+          fi
+          (cd artifacts && sha256sum -c "$(basename "${sums[0]}")")
+
+      - name: Publish GitHub Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          prerelease_args=()
+          if [[ "$tag" == *-* ]]; then
+            prerelease_args=(--prerelease)
+          fi
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $tag already exists: updating assets"
+            gh release upload "$tag" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            # gh release create uploads all assets to a draft first and publishes only after upload
+            # completes, so downstream consumers never see a release without its JAR and checksum.
+            gh release create "$tag" artifacts/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$tag" \
+              --verify-tag \
+              --generate-notes \
+              "${prerelease_args[@]}"
+          fi
