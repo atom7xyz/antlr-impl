@@ -24,11 +24,11 @@ java -jar target/antlr-impl-1.1.0-jar-with-dependencies.jar [options]
 
 Options:
 
-- `-parse`, `-interpret` — run parsing/semantic analysis only, or parse and execute
-- `-ijvm`, `-asm8088` — target language
-- `-file <path>` — path to the source file
-- `-d`, `-debug` — print parser/semantic diagnostics and debug output
-- `-trace` — print execution trace snapshots
+- `-parse`, `-interpret`: run parsing/semantic analysis only, or parse and execute
+- `-ijvm`, `-asm8088`: target language
+- `-file <path>`: path to the source file
+- `-d`, `-debug`: print parser/semantic diagnostics and debug output
+- `-trace`: print execution trace snapshots
 
 Examples:
 
@@ -41,16 +41,6 @@ java -jar target/antlr-impl-1.1.0-jar-with-dependencies.jar -parse -ijvm -d \
 java -jar target/antlr-impl-1.1.0-jar-with-dependencies.jar -interpret -asm8088 -trace \
   -file src/main/resources/examples/8088/8088_test_fibonacci.asm
 ```
-
-## Structure
-
-- `src/main/antlr4/` — ANTLR 4 lexer and parser grammars for IJVM and 8088
-- `src/main/java/xyz/atom7/parser/` — parsers and semantic analyzers
-- `src/main/java/xyz/atom7/interpreter/` — IJVM and 8088 interpreters
-- `src/main/java/xyz/atom7/tracer/` — step-by-step execution tracers
-- `src/main/java/xyz/atom7/bridge/` — `DebugSession` API (step, run, input, state deltas) for external clients
-- `src/main/resources/examples/` — sample IJVM (`.jas`) and 8088 (`.asm`) programs
-- `src/main/resources/LaTeX/antlr-impl.pdf` — technical report detailing the architecture and supported instruction sets
 
 ## License
 
