@@ -14,12 +14,12 @@ mvn test
 mvn package
 ```
 
-`mvn package` builds an executable fat JAR at `target/antlr-impl-1.1.0-jar-with-dependencies.jar`. Prebuilt JARs are also published under GitHub Releases.
+`mvn package` builds an executable fat JAR at `target/antlr-impl-1.2.0-jar-with-dependencies.jar`. Prebuilt JARs are also published under GitHub Releases.
 
 ## Usage
 
 ```bash
-java -jar target/antlr-impl-1.1.0-jar-with-dependencies.jar [options]
+java -jar target/antlr-impl-1.2.0-jar-with-dependencies.jar [options]
 ```
 
 Options:
@@ -34,11 +34,11 @@ Examples:
 
 ```bash
 # Parse and check an IJVM program
-java -jar target/antlr-impl-1.1.0-jar-with-dependencies.jar -parse -ijvm -d \
+java -jar target/antlr-impl-1.2.0-jar-with-dependencies.jar -parse -ijvm -d \
   -file "src/main/resources/examples/ijvm/ijvm_test_1_(13-06-2023).jas"
 
 # Interpret an 8088 program with execution tracing
-java -jar target/antlr-impl-1.1.0-jar-with-dependencies.jar -interpret -asm8088 -trace \
+java -jar target/antlr-impl-1.2.0-jar-with-dependencies.jar -interpret -asm8088 -trace \
   -file src/main/resources/examples/8088/8088_test_fibonacci.asm
 ```
 
